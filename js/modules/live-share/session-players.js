@@ -35,12 +35,22 @@
  * Session state (5B.3): an admitted player is told whether a Battle Map is shared at all
  * (session-state, right after its join-result, and again whenever that changes), so its page can say
  * "the DM isn't sharing a map yet" instead of loading forever. Admitted players only, like the map.
+ *
+ * Map pings (Milestone 6): an admitted player's map-ping is a point on the shared Battle Map. The host
+ * accepts it only while a map is shared and the point lies on it (the committed snapshot's fitted
+ * rectangle, the area every player's view is built around), and only within the ping limit, a second
+ * limit on top of the inbound one, per player: PING_LIMIT. An accepted ping gets a host id and the
+ * pinging seat, taken from the model (never from the message), and goes to every admitted player, the
+ * sender included, through send(): never a waiting peer. A ping is an event, not state: nothing keeps
+ * it, so it is never in a publication, a save, a snapshot or anything a late joiner is sent. Refused
+ * pings get no answer (a player clicking fast is not told off per click) and close no connection.
  */
 import { createAdmissionModel } from './admission.js';
 import { createAttemptLimiter } from './admission-throttle.js';
 import { maySend, mayAccept } from './admission-gate.js';
-import { PROTOCOL_V1, encode, parsePlayerMessage, admissionRequestOf, encodeAdmissionState, encodeJoinResult, encodeSessionEnded } from './protocol-v1.js';
+import { PROTOCOL_V1, encode, parsePlayerMessage, admissionRequestOf, encodeAdmissionState, encodeJoinResult, encodeSessionEnded, encodeMapPing } from './protocol-v1.js';
 import { createSnapshotSender } from './snapshot-sender.js';
+import { computeViewBox } from './battlemap-view.js';
 import { createAssetSender } from './asset-sender.js';
 
 // The most player links one session keeps: the relay's room size (relay/room-core.mjs
@@ -50,6 +60,9 @@ export const MAX_PLAYER_LINKS = 8;
 // Messages a peer may send per window before the rest are dropped unread (admission requests have
 // their own, tighter limits in the model; asset requests are bounded by the asset sender's queue).
 export const INBOUND_LIMIT = Object.freeze({ limit: 100, windowMs: 10000 });
+// Map pings a player may make per window (Milestone 6): enough to point at a few spots in a row at
+// human speed, while a held-down auto-clicker gets 4 through every 4 s. The rest are dropped unanswered.
+export const PING_LIMIT = Object.freeze({ limit: 4, windowMs: 4000 });
 // How long a removed player's link stays open for its session-ended to arrive.
 export const CLOSE_GRACE_MS = 1000;
 
@@ -75,6 +88,8 @@ export function createSessionPlayers({
 } = {}) {
   const peers = new Map(); // peerId -> { id, link, closing, closeTimer, lastAdmissionText, off }
   const inbound = createAttemptLimiter({ ...INBOUND_LIMIT, maxKeys: MAX_PLAYER_LINKS * 2, ...(now ? { now } : {}) });
+  const pingLimit = createAttemptLimiter({ ...PING_LIMIT, maxKeys: MAX_PLAYER_LINKS * 2, ...(now ? { now } : {}) });
+  let lastPingId = 0;
   let ended = false;
   const stats = {
     linksRefused: 0,
@@ -84,6 +99,8 @@ export function createSessionPlayers({
     lastProtocolError: null, // fixed strings only, never a peer's text
     messagesRefused: 0, // valid, but not allowed in the peer's state
     lastRefused: null,
+    // Map pings (counts only: never a point, a seat or a payload).
+    pings: { accepted: 0, limited: 0, refused: 0 }, // refused: no map shared, or the point is off the map
   };
 
   const stateOf = (peerId) => (admission.admittedSeat(peerId) !== null ? 'admitted' : 'unadmitted');
@@ -129,6 +146,7 @@ export function createSessionPlayers({
   function disconnect(peer, reason) {
     if (peer.closing) return;
     peer.closing = true;
+    pingLimit.clear(peer.id);
     snapshots.removePeer(peer.id);
     assets.removePeer(peer.id);
     if (reason) {
@@ -169,6 +187,40 @@ export function createSessionPlayers({
     refreshAdmissionState();
   }
 
+  // Where a ping may land: the committed Battle Map snapshot's fitted rectangle (the map surface and
+  // everything on it, padded by a cell: what each player's view is built around), or null when no map
+  // is shared. Player-safe published data only, never the Battle Map's own state. Fails closed.
+  function sharedMapArea() {
+    try {
+      const snapshot = getSnapshot();
+      return snapshot ? computeViewBox(snapshot) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  // An admitted player's ping: limited, checked against the shared map, then sent to every admitted
+  // player (the sender too) as the host's event, with the seat the model says this peer holds.
+  function handlePing(peer, message) {
+    if (!pingLimit.allowed(peer.id)) {
+      stats.pings.limited += 1;
+      return;
+    }
+    pingLimit.record(peer.id);
+    const seatId = admission.admittedSeat(peer.id);
+    const seat = seatId === null ? null : admission.seats().find((s) => s.id === seatId);
+    const box = sharedMapArea();
+    const { x, y } = message;
+    if (!seat || !box || x < box.x || y < box.y || x > box.x + box.w || y > box.y + box.h) {
+      stats.pings.refused += 1;
+      return;
+    }
+    const encoded = encodeMapPing({ surface: message.surface, id: ++lastPingId, x, y, seat });
+    if (!encoded.ok) return;
+    stats.pings.accepted += 1;
+    for (const p of [...peers.values()]) if (!p.closing && stateOf(p.id) === 'admitted') send(p, 'map-ping', encoded.text);
+  }
+
   function receive(peer, data) {
     if (peers.get(peer.id) !== peer || peer.closing || ended) return;
     if (!inbound.allowed(peer.id)) {
@@ -192,6 +244,7 @@ export function createSessionPlayers({
     // Only admission changes are news to the page (an asset request is not: the DM's seat list must not
     // be rebuilt under the pointer for every request during a transfer).
     if (message.type === 'asset-request') return assets.request(peer.id, message.assetIds);
+    if (message.type === 'map-ping') return handlePing(peer, message); // not news to the DM's page either
     if (message.type === 'join-request' || message.type === 'rejoin-request') handleAdmission(peer, message);
     else if (message.type === 'leave') handleLeave(peer);
     onChange();
@@ -240,6 +293,7 @@ export function createSessionPlayers({
       snapshots.removePeer(peerId);
       assets.removePeer(peerId);
       inbound.clear(peerId);
+      pingLimit.clear(peerId);
       if (!ended) admission.peerDisconnected(peerId);
       refreshAdmissionState();
       onChange();
@@ -285,6 +339,8 @@ export function createSessionPlayers({
         if (peer.closeTimer !== null) clearTimer(peer.closeTimer);
       }
       peers.clear();
+      inbound.clear();
+      pingLimit.clear();
       snapshots.dispose();
       assets.dispose();
       onChange();
@@ -315,7 +371,7 @@ export function createSessionPlayers({
 
     /** Counts and states only: never a credential, the password or message content. */
     diagnostics() {
-      return { ...this.counts(), ...stats, admission: admission.diagnostics(), snapshots: snapshots.diagnostics(), assets: assets.diagnostics() };
+      return { ...this.counts(), ...stats, pings: { ...stats.pings }, admission: admission.diagnostics(), snapshots: snapshots.diagnostics(), assets: assets.diagnostics() };
     },
   };
 }

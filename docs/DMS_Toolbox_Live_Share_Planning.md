@@ -196,7 +196,19 @@ No Live Share behavior changed.
 - **Unchanged:** admission, protocol v1, the relay, the player page and its URL (decided: the public page names come with the site navigation entry in Milestone 9, §30).
 - **Milestone 5 is complete** (5A, 5B, 5C): its exit holds. The Safari hidden-tab check is still pending (ADR §9). Live Share is still not linked from the site (Milestone 9).
 
-**Next:** Milestone 6, player ping (§24).
+**Milestone 6, player map pings (implemented 2026-12-02; not yet released):** details in [live-share-session-host-architecture.md](live-share-session-host-architecture.md) §6.7.
+- **A click or tap on the map** (a press that doesn't pan or pinch: the 5 px tap seam) asks the host to ping that point. Players stay otherwise read-only.
+- **Protocol v1:** `map-ping { surface: 'battle-map', x, y }` from a player; the host sends `map-ping { surface, id, x, y, seat: { id, name } }`, with its own event id and the seat the model says the sender holds. The player supplies only the point.
+- **The point is in Battle Map world coordinates,** never screen pixels, so it is the same map spot for every player whatever their pan, zoom or window size. Finite, within the snapshot's coordinate bound (1e7), and on the shared map (the committed snapshot's fitted rectangle), checked by the host.
+- **The host decides:** only an admitted player (the same gate as everything else), only with a map shared, and at most 4 pings per player per 4 s (a second limit on top of the 100 messages / 10 s inbound one). Refusals get no answer and close nothing.
+- **Every admitted player sees it, the sender too;** waiting players never do (a ping point is map information). **The DM's Battle Map doesn't** (decided: §17).
+- **No local echo:** the player draws only the host's accepted event.
+- **A marker for 3 s** (a ring and a dot, with the seat name), on the map's own coordinates so it stays put through pan, zoom and resizes, never catching a press. Several at once, at most 16. Cleared at once when the session ends, the player is removed or leaves, or the connection is lost.
+- **An event, not state:** no publication, revision, save, draft or background work; nothing kept, so late joiners and reloads get no old ping.
+- **Room lock and password** affect new joins only; joined players keep pinging.
+- **Milestone 6 is complete.**
+
+**Next:** Milestone 7, reconnect / recovery (§24).
 
 **Backlog (Battle Map, found during the 2.3.27 and 2.3.28 reviews; not yet fixed):**
 - Pre-existing: a touch long-press (and Ctrl+click on a Mac, which is a primary-button press) starts a token drag before its menu opens, so on release an off-grid token snaps and the map is marked unsaved (the 2.3.28 right-click fix does not cover a primary-button press).
@@ -1186,6 +1198,14 @@ Map pinging is the first player-originated interaction.
 
 This keeps players effectively read-only while giving them a useful way to point at the map.
 
+*As implemented in Milestone 6 (2026-12-02; ADR §6.7):*
+- **Interaction:** a click or tap on the shared map, the press that doesn't pan (under 5 px of movement) or pinch.
+- **Message:** `map-ping { surface: 'battle-map', x, y }`, a point in Battle Map world coordinates. The player sends nothing else; who pinged is the host's to say.
+- **Validation:** admitted seat (the admission gate), coordinates finite, within 1e7 and on the shared map (the committed snapshot's fitted rectangle), and 4 pings per player per 4 s.
+- **Broadcast:** the accepted ping, with a host event id and the pinging seat, to every admitted player, the sender included; never to a waiting peer.
+- **"All connected clients" are the players.** The DM's Battle Map shows no pings in Milestone 6: nothing in this plan routes player input to a surface, and the surface boundary carries publications from surfaces to the session host only. Showing them there (on the publishing Battle Map tab) can come later, through the boundary.
+- **Indicator:** a marker for 3 s at that map point, with the seat name. Pings are events: never saved, published or replayed.
+
 ---
 
 # 18. Connection and Reconnection
@@ -1773,6 +1793,14 @@ Exit: a nontechnical user can host and join a session without understanding WebR
 ## Milestone 6 — Player Ping
 
 The first meaningful player-originated interaction, with the host validating, rate-limiting and broadcasting each ping.
+
+*Implemented 2026-12-02 (ADR §6.7; §17). **Milestone 6 is complete.***
+- the tap seam sends a ping: a point in Battle Map world coordinates;
+- the host checks admission, coordinates and the per-player ping limit, then broadcasts to admitted players only;
+- players draw a temporary marker, anchored to the map;
+- nothing is persisted or published.
+
+Exit: players can point at the shared map, and every joined player sees it at the same spot, without any player gaining control of map state.
 
 ## Milestone 7 — Reconnect / Recovery
 

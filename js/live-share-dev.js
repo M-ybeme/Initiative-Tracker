@@ -18,6 +18,9 @@
  * kept or stored: there is no automatic reconnect yet (Milestone 7).
  * Milestone 5B.3: the product join screen (seat, password when required, Join Room), its progress
  * and its reason-specific messages; diagnostics move into a collapsed troubleshooting section.
+ * Milestone 6: map pings. A click or tap on the shown map (a press that didn't pan, player-view.js)
+ * asks the host to ping that point, in Battle Map world coordinates; nothing is drawn until the host
+ * accepts it and sends it to every admitted player, this one included (ping-layer.js).
  * Legacy, development only: the Milestone 0 host below still sends a v0 "hello" (the networking
  * harness); the player accepts that one message and nothing else of v0. It goes when that harness moves
  * to the session host.
@@ -45,6 +48,7 @@ import { createAssetCache } from './modules/live-share/asset-cache.js';
 import { createSnapshotReceiver } from './modules/live-share/battlemap-snapshot.js';
 import { renderBattleMapSnapshot, setPlayerView, computeViewBox } from './modules/live-share/battlemap-view.js';
 import { createPlayerView } from './modules/live-share/player-view.js';
+import { createPingLayer } from './modules/live-share/ping-layer.js';
 // Built-in token images by preset id (2.3.30); published as globalThis.BattleMapTokenPresets.
 import './modules/battle-map-token-presets.js';
 
@@ -480,6 +484,39 @@ async function initPlayer(roomId) {
     waiting.classList.toggle('d-none', !text || !seat || ended);
     if (seat && !ended && (latest || mapShared === false)) setState('connected');
   };
+  // ---- Pings (Milestone 6) ----
+  // Only the host's accepted pings are drawn: a tap sends a request and shows nothing by itself, so
+  // what this player sees is what everyone sees, and a refused or rate-limited ping shows nothing.
+  const pingCounts = { sent: 0, received: 0 };
+  const pings = createPingLayer({
+    doc: document,
+    onChange: () => {
+      diag.pings = pingDiag();
+      renderDiagnostics();
+    },
+  });
+  const pingDiag = () => ({ ...pingCounts, ...pings.stats() });
+  diag.pings = pingDiag();
+  const r2 = (n) => Math.round(n * 100) / 100;
+  // A ping needs a joined player looking at a live map: not while joining, loading, ended or cut off.
+  // A background image still loading doesn't matter: a ping is a point on the structured map.
+  const canPing = () => !!(state === 'connected' && seat && !ended && latest && link && link.opened && !diag.versionMismatch);
+  const requestPing = (world) => {
+    if (!canPing()) return;
+    // On the map only: the area the host accepts (the fitted rectangle, the map and its contents).
+    const box = computeViewBox(latest);
+    if (world.x < box.x || world.y < box.y || world.x > box.x + box.w || world.y > box.y + box.h) return;
+    if (sendV1('map-ping', { surface: 'battle-map', x: r2(world.x), y: r2(world.y) })) pingCounts.sent += 1;
+    diag.pings = pingDiag();
+  };
+  const showPing = (ping) => {
+    if (!seat || ended || !latest || ping.surface !== 'battle-map') return;
+    pingCounts.received += 1;
+    pings.show(ping, latest.grid.size);
+    pings.attach($('ls-map'));
+  };
+  const clearPings = () => pings.clear();
+
   // The player's own pan / zoom (2.3.30). Local only: it changes which part of the map this screen
   // shows, never the snapshot, and nothing about it is ever sent to the host.
   let viewFrame = 0;
@@ -495,9 +532,9 @@ async function initPlayer(roomId) {
         diag.view = camera.stats();
       });
     },
-    // A click or tap that did not pan: reserved for player pings (Milestone 6); for now it is only
-    // counted in the diagnostics.
-    onTap: () => {
+    // A click or tap that did not pan or pinch: a ping at that map point (Milestone 6).
+    onTap: (world) => {
+      requestPing(world);
       diag.view = camera.stats();
       renderDiagnostics();
     },
@@ -513,6 +550,8 @@ async function initPlayer(roomId) {
     if (!latest) return;
     const background = assets.backgroundFor(latest);
     renderBattleMapSnapshot($('ls-map'), latest, { background, tokenUrl: (id) => assets.url(id), presetUrl }, camera.view());
+    pings.attach($('ls-map')); // the redraw replaced the map's contents; the pings go back on top
+    diag.pings = pingDiag();
     diag.view = camera.stats();
     const status = latest.background ? assets.status(latest.background.assetId) : null;
     $('ls-map-assets').textContent = !latest.background
@@ -558,6 +597,7 @@ async function initPlayer(roomId) {
     if (ended) return;
     ended = true;
     password.value = '';
+    clearPings();
     markMapDisconnected();
     // The session is over: every received image is released; the structured map stays.
     assets.dispose();
@@ -659,6 +699,8 @@ async function initPlayer(roomId) {
       } else if (message.type === 'asset-abort') {
         if (seat) assets.handleAbort(message);
         diag.assets = assets.stats();
+      } else if (message.type === 'map-ping') {
+        showPing(message);
       }
     });
     link.on('failed', (failure) => {
@@ -670,6 +712,7 @@ async function initPlayer(roomId) {
       // When the host ends the session the data channel can close a moment before the relay's
       // "host left" arrives; keep listening briefly so the player is told the real reason.
       setStatus(CONNECTION_LOST);
+      clearPings();
       markMapDisconnected();
       setTimeout(() => leave(null, 'host-disconnected'), 2000);
     });

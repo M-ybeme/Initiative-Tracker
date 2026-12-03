@@ -13,20 +13,24 @@
  *
  *   host -> peer   unadmitted: admission-state, join-result, session-ended
  *                  admitted:   join-result, session-state, session-ended, surface-snapshot,
- *                              asset-meta, asset-abort, asset-chunk (binary)
+ *                              asset-meta, asset-abort, asset-chunk (binary), map-ping
  *   peer -> host   unadmitted: join-request, rejoin-request, leave
- *                  admitted:   asset-request, leave
+ *                  admitted:   asset-request, leave, map-ping
+ *
+ * Milestone 6: map-ping (a ping, both ways) is listed for admitted peers only. An accepted ping is a
+ * point on the shared map, Battle Map information like the map itself, so a waiting peer is never sent
+ * one, and a peer can ping only while it holds a seat.
  */
 
 export const PEER_STATES = Object.freeze(['unadmitted', 'admitted']);
 
 const SEND = Object.freeze({
   unadmitted: new Set(['admission-state', 'join-result', 'session-ended']),
-  admitted: new Set(['join-result', 'session-state', 'session-ended', 'surface-snapshot', 'asset-meta', 'asset-abort', 'asset-chunk']),
+  admitted: new Set(['join-result', 'session-state', 'session-ended', 'surface-snapshot', 'asset-meta', 'asset-abort', 'asset-chunk', 'map-ping']),
 });
 const ACCEPT = Object.freeze({
   unadmitted: new Set(['join-request', 'rejoin-request', 'leave']),
-  admitted: new Set(['asset-request', 'leave']),
+  admitted: new Set(['asset-request', 'leave', 'map-ping']),
 });
 
 /** Whether the host may send a message of `type` (an asset chunk is 'asset-chunk') to a peer in `state`. */

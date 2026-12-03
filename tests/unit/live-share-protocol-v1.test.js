@@ -220,15 +220,15 @@ describe('protocol v1: host -> player', () => {
 });
 
 describe('admission gate: what an unadmitted peer may be sent', () => {
-  const GAME = ['surface-snapshot', 'asset-meta', 'asset-chunk', 'asset-abort', 'session-state', 'ping', 'battlemap-snapshot', 'hello'];
+  const GAME = ['surface-snapshot', 'asset-meta', 'asset-chunk', 'asset-abort', 'session-state', 'map-ping', 'ping', 'battlemap-snapshot', 'hello'];
 
   it('an unadmitted peer may be sent admission state, its join result and session-ended, and nothing else', () => {
     for (const type of ['admission-state', 'join-result', 'session-ended']) expect(maySend('unadmitted', type)).toBe(true);
     for (const type of GAME) expect(maySend('unadmitted', type)).toBe(false);
   });
 
-  it('an admitted peer may be sent surface and asset traffic, but not pings yet nor admission state', () => {
-    for (const type of ['surface-snapshot', 'asset-meta', 'asset-chunk', 'asset-abort', 'session-state', 'session-ended', 'join-result']) expect(maySend('admitted', type)).toBe(true);
+  it('an admitted peer may be sent surface and asset traffic and map pings (Milestone 6), but not admission state', () => {
+    for (const type of ['surface-snapshot', 'asset-meta', 'asset-chunk', 'asset-abort', 'session-state', 'session-ended', 'join-result', 'map-ping']) expect(maySend('admitted', type)).toBe(true);
     for (const type of ['ping', 'admission-state', 'battlemap-snapshot', 'hello']) expect(maySend('admitted', type)).toBe(false);
   });
 
@@ -248,10 +248,12 @@ describe('admission gate: what an unadmitted peer may be sent', () => {
     for (const type of ['join-request', 'rejoin-request', 'leave']) expect(mayAccept('unadmitted', type)).toBe(true);
     expect(mayAccept('unadmitted', 'asset-request')).toBe(false); // no assets before admission
     expect(mayAccept('unadmitted', 'ping')).toBe(false);
+    expect(mayAccept('unadmitted', 'map-ping')).toBe(false); // Milestone 6: no ping before admission
     expect(mayAccept('admitted', 'asset-request')).toBe(true);
     expect(mayAccept('admitted', 'leave')).toBe(true);
     expect(mayAccept('admitted', 'join-request')).toBe(false);
     expect(mayAccept('admitted', 'rejoin-request')).toBe(false);
-    expect(mayAccept('admitted', 'ping')).toBe(false); // Milestone 6
+    expect(mayAccept('admitted', 'map-ping')).toBe(true); // Milestone 6
+    expect(mayAccept('admitted', 'ping')).toBe(false); // not a message type
   });
 });

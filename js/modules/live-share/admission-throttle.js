@@ -48,8 +48,10 @@ export function createAttemptLimiter({ limit, windowMs, maxKeys = 64, now = () =
       }
       w.count += 1;
     },
-    clear() {
-      windows.clear();
+    /** Forget `key`'s window, or (no key) every window. */
+    clear(key) {
+      if (key === undefined) windows.clear();
+      else windows.delete(key);
     },
     get size() {
       return windows.size;

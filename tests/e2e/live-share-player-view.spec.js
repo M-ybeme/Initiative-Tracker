@@ -198,8 +198,6 @@ test.describe('Live Share player view polish (2.3.30)', () => {
     await expect.poll(async () => player.locator('.ls-background-image').count(), { timeout: 15000 }).toBe(1);
     await expect(player.locator('[data-token-id="t_bard"]')).toHaveAttribute('data-art', 'preset');
     const published = await hostSnapshot(host);
-    const hostTexts0 = (await sentText(host)).length;
-    const playerSends0 = await playerSends(player);
     // View changes are drawn on the next animation frame: read the viewBox after it.
     const settled = async () => {
       await player.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
@@ -213,11 +211,16 @@ test.describe('Live Share player view polish (2.3.30)', () => {
     const box = await player.locator(MAP).boundingBox();
     const centre = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 
-    // A click without a drag is a tap candidate (for future pings): the view does not move.
+    // A click without a drag is a tap: since Milestone 6 a map ping (live-share-map-ping.spec.js), and
+    // the view does not move.
     await player.mouse.click(centre.x, centre.y);
     await expect.poll(async () => JSON.parse(await player.getByTestId('diagnostics').textContent()).view.taps).toBe(1);
     expect(await settled()).toBe(fitBox);
     await expect.poll(() => viewMode(player)).toBe('fit');
+    await expect.poll(() => player.locator(`${MAP} .ls-ping`).count(), { timeout: 5000 }).toBe(1);
+    // From here on, panning and zooming send nothing.
+    const hostTexts0 = (await sentText(host)).length;
+    const playerSends0 = await playerSends(player);
 
     // Wheel zoom about the pointer.
     await player.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.4);
@@ -328,11 +331,16 @@ test.describe('Live Share player view polish (2.3.30)', () => {
     await importMap(host, await makeMap(host, { width: 1200, height: 500 }), { tokens: [{ id: 't_bard', name: 'Bard', imgSrc: BARD, x: 100, y: 100, w: 50, h: 50, rot: 0 }] });
     await expect.poll(() => viewMode(player), { timeout: 15000 }).toBe('fit');
 
-    // Everything the player ever sent was its join request, then asset requests: no view state in any form.
+    // Everything the player ever sent was its join request, asset requests and the one ping of its one
+    // tap (a map point only): no view state in any form.
     const sent = await player.evaluate(() => window.__playerSent);
     expect(sent.length).toBeGreaterThan(1);
     expect(JSON.parse(sent[0])).toEqual({ seatId: expect.any(String), v: 1, type: 'join-request' });
-    for (const m of sent.slice(1)) expect(JSON.parse(m).type).toBe('asset-request');
+    const later = sent.slice(1).map((m) => JSON.parse(m));
+    for (const m of later) expect(['asset-request', 'map-ping']).toContain(m.type);
+    const pings = later.filter((m) => m.type === 'map-ping');
+    expect(pings).toHaveLength(1);
+    expect(Object.keys(pings[0]).sort()).toEqual(['surface', 'type', 'v', 'x', 'y']);
     expect(sent.join('')).not.toMatch(/view|zoom|viewBox|tap|pan/i);
     expect(hostErrors).toEqual([]);
     expect(p.errors).toEqual([]);

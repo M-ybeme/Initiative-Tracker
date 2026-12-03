@@ -22,13 +22,18 @@
  *                                                                      client is Milestone 7)
  *                    leave           {}
  *                    asset-request   { assetIds }
+ *                    map-ping        { surface, x, y }                 Milestone 6: "look here", a point in the
+ *                                                                      surface's world space (never screen px)
+ *   host -> player   map-ping        { surface, id, x, y, seat: { id, name } }   an accepted ping, to every
+ *                                                                      admitted player (the sender too); id and
+ *                                                                      seat are the host's, never the player's
  *
- * Reasons are fixed codes, never exception text. Pings are Milestone 6.
+ * Reasons are fixed codes, never exception text.
  *
  * Which of these a peer may be sent before it is admitted is admission-gate.js's decision.
  */
 import { MAX_CHANNEL_MESSAGE_BYTES } from './protocol.js';
-import { validateBattleMapSnapshot } from './battlemap-snapshot.js';
+import { validateBattleMapSnapshot, MAX_COORD } from './battlemap-snapshot.js';
 import { validateAssetRequest, validateAssetMeta, validateAssetAbort, parseAssetChunk } from './asset-protocol.js';
 import { isSeatId, isCredential, isPasswordValue, MAX_SEATS, MAX_SEAT_NAME } from './admission.js';
 
@@ -80,6 +85,23 @@ export function encodeSurfaceSnapshot(surface, snapshot) {
   return encode('surface-snapshot', { surface, revision, payload });
 }
 
+// ---- Map pings (Milestone 6) -------------------------------------------------------------------------
+
+/**
+ * The surfaces a player may ping: only the Battle Map. A ping is a point in that surface's world space
+ * (the coordinates the player's snapshot uses, never screen pixels), so it lands on the same spot of
+ * the map for every player whatever their own pan, zoom or window size.
+ */
+export const PING_SURFACES = Object.freeze(['battle-map']);
+// A ping coordinate: a finite number within the snapshot's own coordinate bound (battlemap-snapshot.js
+// MAX_COORD). JSON can't carry NaN, but an overflowing literal (1e999) parses as Infinity: refused here.
+export const isPingCoord = (v) => typeof v === 'number' && Number.isFinite(v) && Math.abs(v) <= MAX_COORD;
+const isPingSurface = (v) => typeof v === 'string' && PING_SURFACES.includes(v);
+const isPingId = (v) => Number.isSafeInteger(v) && v >= 1;
+
+/** The accepted ping the host sends every admitted player: the host's id and seat, the checked point. */
+export const encodeMapPing = ({ surface, id, x, y, seat }) => encode('map-ping', { surface, id, x, y, seat: { id: seat.id, name: seat.name } });
+
 // ---- Encoding --------------------------------------------------------------------------------------
 
 /** { ok: true, text } or { ok: false, error } when too large for one channel message. */
@@ -121,6 +143,7 @@ const PLAYER_TO_HOST = {
   'rejoin-request': { fields: ['seatId', 'credential'] },
   leave: { fields: [] },
   'asset-request': { fields: ['assetIds'] },
+  'map-ping': { fields: ['surface', 'x', 'y'] },
 };
 
 /**
@@ -148,6 +171,10 @@ export function parsePlayerMessage(raw) {
         const checked = validateAssetRequest(msg);
         return checked.ok ? checked : bad(checked.error);
       }
+      case 'map-ping':
+        if (!isPingSurface(msg.surface)) return bad('bad ping surface');
+        if (!isPingCoord(msg.x) || !isPingCoord(msg.y)) return bad('bad ping point');
+        return { ok: true, message: { type: 'map-ping', surface: msg.surface, x: msg.x, y: msg.y } };
     }
     return { ok: false, error: 'unknown message type' };
   } catch {
@@ -170,6 +197,7 @@ const HOST_TO_PLAYER = {
   'surface-snapshot': { fields: ['surface', 'revision', 'payload'] },
   'asset-meta': { fields: ['asset'] },
   'asset-abort': { fields: ['assetId', 'reason'] },
+  'map-ping': { fields: ['surface', 'id', 'x', 'y', 'seat'] },
 };
 
 function seatSummary(s) {
@@ -238,6 +266,12 @@ export function parseHostMessage(raw) {
       case 'asset-abort': {
         const checked = validateAssetAbort(msg);
         return checked.ok ? checked : bad(checked.error);
+      }
+      case 'map-ping': {
+        const s = msg.seat;
+        if (!isPingSurface(msg.surface) || !isPingId(msg.id) || !isPingCoord(msg.x) || !isPingCoord(msg.y)) return bad('bad map ping');
+        if (!isPlainObject(s) || Object.keys(s).length !== 2 || !isSeatId(s.id) || typeof s.name !== 'string' || !s.name.trim() || s.name.length > MAX_SEAT_NAME) return bad('bad map ping');
+        return { ok: true, message: { type: 'map-ping', surface: msg.surface, id: msg.id, x: msg.x, y: msg.y, seat: { id: s.id, name: s.name } } };
       }
     }
     return { ok: false, error: 'unknown message type' };

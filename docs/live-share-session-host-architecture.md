@@ -537,7 +537,7 @@ Milestone 5B is built in three reviewable stages:
 **Pre-admission send gate** (`admission-gate.js`):
 - **Unadmitted peers** may be sent only `admission-state`, `join-result` and `session-ended`. They may send only `join-request`, `rejoin-request` and `leave`.
 - **Admitted peers** may be sent `join-result`, `session-state`, `session-ended`, `surface-snapshot`, `asset-meta`, `asset-abort` and asset chunks. They may send `asset-request` and `leave`.
-- **Deny by default:** pings are unlisted until Milestone 6, and anything else nobody placed in the policy is refused for everyone.
+- **Deny by default:** pings are unlisted until Milestone 6, and anything else nobody placed in the policy is refused for everyone. *(Milestone 6 lists `map-ping` both ways, for admitted peers only: §6.7.)*
 - **5B.2** routes every send through `maySend` and every received message through `mayAccept`.
 
 ### 6.4 Admission enforced on real peers (5B.2, 2026-10-09)
@@ -868,6 +868,81 @@ Pre-made seats were rejected for three reasons:
 
 The session-host spec now accepts the leave dialog on reload, and checks that it is `beforeunload`. The other specs use the new helpers (`seatAction`, `renameSeat`, `setRoomPassword`, `setRoomLocked`, `endSession`). 17 deliberate breakages were each caught.
 
+### 6.7 Player map pings (Milestone 6, 2026-12-02)
+
+The first thing a player does rather than watches: a player points at a spot on the shared Battle Map and every joined player sees it for a moment. Players are otherwise still read-only.
+
+**Modules:**
+- `protocol-v1.js`: `map-ping` both ways, `encodeMapPing`, `isPingCoord`, `PING_SURFACES`.
+- `admission-gate.js`: `map-ping` listed for admitted peers, in and out.
+- `session-players.js`: validation, the ping limit and the broadcast (`handlePing`).
+- `ping-layer.js` (new): the player's temporary markers.
+- `live-share-dev.js`: the player's tap wired to a request; accepted pings drawn.
+- `admission-throttle.js`: `clear(key)` forgets one key. Before, the inbound limiter's `clear(peerId)` on one player's disconnect cleared every player's window (the argument was ignored).
+
+**Protocol v1** (exact field lists, as for every v1 type):
+- **player → host:** `map-ping { surface: 'battle-map', x, y }`. Nothing else: no seat, name, peer id, color, time, recipients, token id or text. Any other field refuses the message.
+- **host → player:** `map-ping { surface, id, x, y, seat: { id, name } }`.
+  - `id` is the host's, a positive integer counting accepted pings in this session.
+  - `seat` is the seat the admission model says the sending peer holds (its current name), never anything from the message.
+- **Surfaces:** `PING_SURFACES` is `['battle-map']`; any other surface is refused.
+
+**Coordinates:** a point in the Battle Map's world space, the coordinates of the player-safe snapshot (the SVG viewBox the player draws in), never screen pixels.
+- The player converts its press with `player-view.js` `clientToWorld` (the tested helper the pan and zoom use), through its own view. So the point is the same map spot whatever that player's pan, zoom or window size, and every player draws it there in its own view.
+- **On the wire:** finite numbers with |v| ≤ `MAX_COORD` (1e7, the snapshot validator's own bound), checked on both sides. JSON can't carry NaN; an overflowing literal (`1e999`) parses as Infinity and is refused.
+- **On the host:** also inside the committed snapshot's fitted rectangle (`computeViewBox`: the map surface and everything on it, padded by a cell), the area every player's view is built around. A ping off it, or with no map shared, is refused. The host reads only the publication store's player-safe snapshot, never the Battle Map's own state. The player checks the same area before sending.
+- The player rounds to 0.01 world units. A tap on a token is a ping at that point: no token id is involved.
+
+**Host handling** (inbound, after the existing checks: the 100 messages / 10 s inbound limit, the v1 parse, `mayAccept` in the peer's current state, closing peers ignored):
+1. **The ping limit**, `PING_LIMIT`: 4 pings per player per 4 s.
+   - A fixed window per player, from the existing `createAttemptLimiter` (no timers; a clock that went backwards starts a new window), one limiter per session.
+   - At most 16 tracked players; a player's window is forgotten on disconnect, removal and session end.
+   - Enough to point at a few spots in a row at human speed; a held-down auto-clicker gets 4 through every 4 s.
+   - It's a second limit on top of the inbound one, not a replacement: a flood past 100 messages is still dropped unread, and counted there.
+   - Per player, so one player's spam limits nobody else.
+2. **The map check** (above).
+3. **Broadcast:** one encoded event to every peer that is admitted and not closing, the sender included, each through `send()` and the gate. A waiting peer is skipped by the loop and would be refused by the gate (`sendsBlocked` stays 0, asserted).
+
+**Refusals get no answer** and close nothing: not admitted (the gate: `messagesRefused`), malformed (`protocolErrors`), over the limit (`pings.limited`), no map or off the map (`pings.refused`). A player clicking fast isn't told off per click; a later ping works once the window ends.
+
+**An event, never state:**
+- No publication, revision, save, draft, background work or snapshot is touched. The ping path never reaches the publication store or the senders.
+- Nothing keeps a ping: no history on the host or the player. A late joiner, a Battle Map reload or a reconnect gets none.
+- A ping isn't news to the DM's page: it doesn't refresh the seat list (as for asset requests).
+
+**Who sees it:** every admitted player, the sender included. **The DM's Battle Map doesn't (decided).**
+- The planning doc (§17) says the host broadcasts the accepted ping and "all connected clients" render it; the connected clients are the players.
+- Nothing in the roadmap or this ADR puts player input on the DM's Battle Map. The surface boundary (§6.1) is surface → host publication, with no host → surface event channel.
+- So Milestone 6 adds no boundary extension. Showing pings on the DM's map (to the publishing Battle Map tab only) is a possible later addition, through the boundary.
+
+**Player:**
+- **Input:** the existing tap seam. A press released within 5 px (`TAP_SLOP_PX`) with no pinch is a tap.
+  - A drag beyond that pans.
+  - Two pointers pinch; never a tap, even if they barely move.
+  - The wheel zooms. Fit, Leave Session and everything outside the map SVG are not the map.
+  - Only the main mouse button.
+- **Sends only while it can matter:** joined, showing a map (`connected`), the link open, no version mismatch. Not while joining, loading, after the session ended, after removal or leaving, or after the connection was lost.
+  - The background image still loading doesn't matter: a ping is a point on the structured map, which is drawn first.
+- **No local echo:** a tap draws nothing. Only the host's event is drawn, for the sender as for everyone, so what a player sees is what the host accepted and everyone saw.
+- **The marker** (`ping-layer.js`): a ring with a dot and a short pulse (no pulse with reduced motion), in the map's own coordinates, sized by the grid cell, with the seat name above it as text (never markup).
+  - It is in a layer with `pointer-events: none` that is put back on top after every redraw. So it never catches a press, and it stays on its map spot through pan, zoom, Fit, resizes and new snapshots.
+  - Shown for 3 s (`PING_LIFETIME_MS`). Several can be on screen at once, at most 16 (the oldest goes first). The same event twice is drawn once.
+  - Every marker and its timer go at once when the session ends, the player is removed or leaves, or the connection is lost.
+- **Diagnostics:** counts only. The host has `pings { accepted, limited, refused }`; the player has `pings { sent, received, showing, shown, expired, replaced }`. No point, seat or payload.
+
+**Room lock and password** concern new joins only. Joined players keep pinging; no ping code reads either.
+
+**Tests:**
+- `tests/unit/live-share-map-ping.test.js` (29): the protocol both ways, the limiter, the host with the real model, gate and senders over fake links, and the ping layer.
+- `tests/e2e/live-share-map-ping.spec.js` (6), real players over WebRTC through the local relay:
+  - three players with different views (fitted, panned, zoomed; different window sizes) see the same event drawn at the same map point, staying there while their views change; a waiting player gets nothing; it expires; the map, its publication and the Battle Map are untouched; a late joiner gets no old ping;
+  - the rate limit, another player unaffected, recovery;
+  - hostile and removed players (waiting, malformed, forged, off-map, a kicked client that keeps its channel open), with lock and password;
+  - input (click, sub-slop press, drag, wheel, Fit, controls, right-click, touch tap, touch pan, pinches, a real touchscreen tap, Leave);
+  - lifecycle (Battle Map closed and reopened, session end clearing markers at once, no local echo, a lost host).
+- `live-share-player-view.spec.js`: its tap now pings (the one ping, a point only); pan and zoom still send nothing.
+- 12 deliberate breakages were each caught: the gate (accept and send), the admission check in the host, coordinate validation, the ping limit, the broadcast leaving out the sender, the broadcast's admission filter, tap/drag separation, expiry, clearing on session end, a ping becoming news to the DM's page, and the map bounds.
+
 ## 7. Assets when the Battle Map isn't the WebRTC owner
 
 - **What's sent to the host:** only player-safe output, the same bytes players get today.
@@ -889,7 +964,7 @@ What the player receives over its one data channel is routed by **type** and, fo
 session-level   admission-state, join-result, session-state { surfaces: [{ surface, available }] }, session-ended
 surface-level   surface-snapshot { surface: 'battle-map', revision, payload }   → that surface's validator + renderer
 assets          asset-request / asset-meta / chunks / asset-abort   (content-addressed ids; kinds per surface)
-interactions    ping (Milestone 6)
+interactions    map-ping { surface: 'battle-map', x, y } → host → map-ping { surface, id, x, y, seat }   (Milestone 6, §6.7)
 ```
 
 - Each surface registers `{ surface, validate(payload), onSnapshot }` with the player's router. Validators stay explicit schemas (the Battle Map keeps its versioned `dmtoolbox.battlemap.player-safe` payload).
