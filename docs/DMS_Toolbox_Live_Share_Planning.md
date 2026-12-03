@@ -1813,6 +1813,10 @@ Exit: players can point at the shared map, and every joined player sees it at th
 
 Exit: common mobile/browser disconnects recover without restarting the room.
 
+Progress (Milestone 7 is in progress, not complete):
+- **7A.1 (2026-12-03): connected-seat takeover.** A valid current credential now replaces an existing connected transport, not only a disconnected one. The first valid reclaim wins and rotates the credential; anyone presenting the old one gets `invalid-credential`. The old transport is closed quietly, and its later cleanup can't affect the new claim. Reachable at protocol level only until 7A.2 adds the reconnecting player client (ADR §6.8).
+- **Design correction for 7B: relay recovery is opt-in.** A host registering the ordinary way keeps today's immediate teardown when it leaves. Only a host that advertises recovery capability gets the grace period, a resume token and `host-away`. A newer relay therefore can't change behavior for older cached hosts or players. The capability mechanism is decided in 7B (ADR §10).
+
 ## Milestone 8 — Production Networking Hardening
 
 - ~~TURN integration and credential handling~~ (done early, in Milestone 0: §21); remaining TURN work is rate limiting `/turn-credentials` and monitoring TURN usage

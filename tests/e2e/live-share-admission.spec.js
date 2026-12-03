@@ -480,6 +480,55 @@ test.describe('Live Share admission on real peers (5B.2)', () => {
     await a.context.close();
   });
 
+  // Milestone 7A.1: no product page sends a rejoin-request yet (7A.2), so the reclaim goes down the raw
+  // channel, as above. The old player's connection is still open on both ends when the reclaim arrives.
+  test('a valid credential takes over a seat whose player is still connected: the old link is closed quietly, the new one gets the map', async ({ browser }) => {
+    test.setTimeout(90000);
+    const { hostContext, host, session, hostErrors, joinUrl, moveAndSave } = await dmWithMap(browser);
+    const a = await joinedPlayer(browser, joinUrl, 'Aria');
+    const seatA = await seatRow(session, 'Aria').getAttribute('data-seat-id');
+    await expect.poll(() => seatState(session, seatA)).toBe('claimed');
+    const credentialA = (await hostSent(session)).find((m) => m.type === 'join-result' && m.accepted && m.seat.id === seatA).credential;
+
+    const back = await connectPlayer(browser, joinUrl);
+    // Still connected right before the reclaim: this is a takeover, not a reclaim of a dropped seat.
+    expect(await seatState(session, seatA)).toBe('claimed');
+    await sendRaw(back.player, { v: 1, type: 'rejoin-request', seatId: seatA, credential: credentialA });
+    await expect.poll(async () => (await playerLog(back.player)).filter((m) => m.type === 'join-result').map((m) => m.accepted), { timeout: 10000 }).toEqual([true]);
+    // The raw join-result on the wire (the host's send): its usual fields only, no transport identity.
+    const result = (await hostSent(session)).filter((m) => m.type === 'join-result' && m.accepted && m.seat.id === seatA).at(-1);
+    expect(Object.keys(result).sort()).toEqual(['accepted', 'credential', 'seat', 'type', 'v']);
+    expect(Object.keys(result.seat).sort()).toEqual(['id', 'name']);
+    expect(result.credential).not.toBe(credentialA);
+    await expect.poll(() => playerRevision(back.player), { timeout: 15000 }).toBeGreaterThan(0);
+
+    // The old player: its connection closed, never told it was removed (no session-ended).
+    await expect(a.player.getByTestId('player-status')).toHaveText('Connection to the host was lost.', { timeout: 15000 });
+    expect((await playerLog(a.player)).filter((m) => m.type === 'session-ended')).toEqual([]);
+    const aRevision = await playerRevision(a.player);
+
+    // On the host: one seat, claimed by the new connection; the old link's close changed nothing.
+    await expect.poll(() => seatState(session, seatA)).toBe('claimed');
+    await expect(playerCount(session)).toHaveText('1 player joined', { timeout: 10000 });
+    // The diagnostics panel is re-rendered on a timer, so wait for it rather than read it once.
+    await expect.poll(async () => (await diagnostics(host)).players.replaced, { timeout: 10000 }).toBe(1);
+    expect((await diagnostics(host)).players).toMatchObject({ admitted: 1, replaced: 1, sendsBlocked: 0 });
+
+    // A save reaches the new connection only; the spent credential takes nothing over.
+    const next = await moveAndSave();
+    await expect.poll(() => playerRevision(back.player), { timeout: 15000 }).toBe(next.revision);
+    expect(await playerRevision(a.player)).toBe(aRevision);
+    const stale = await connectPlayer(browser, joinUrl);
+    await sendRaw(stale.player, { v: 1, type: 'rejoin-request', seatId: seatA, credential: credentialA });
+    await expect.poll(async () => (await playerLog(stale.player)).filter((m) => m.type === 'join-result').map((m) => m.reason)).toEqual(['invalid-credential']);
+    await expect.poll(() => seatState(session, seatA)).toBe('claimed');
+
+    expect(hostErrors).toEqual([]);
+    expect(back.errors).toEqual([]);
+    await hostContext.close();
+    for (const p of [a, back, stale]) await p.context.close();
+  });
+
   test('a large background to two players at once: both get it intact; a save during the transfers reaches both', async ({ browser }) => {
     test.setTimeout(240000);
     const dm = await openHost(browser);

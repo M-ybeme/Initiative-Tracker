@@ -13,8 +13,8 @@
  *   'available'               enabled, no claim
  *   'claimed'                 claimed, its player connected (claim.connected)
  *   'claimed-disconnected'    claimed, its player's connection closed; the credential stays valid, so
- *                             the seat can be reclaimed with it (modeled here; a reconnecting client
- *                             is Milestone 7)
+ *                             the seat can be reclaimed with it (as can a 'claimed' seat: 7A.1; a
+ *                             reconnecting client is Milestone 7A.2)
  *   'disabled'                not enabled; never claimed (disabling a claimed seat releases it)
  * A disabled seat never has a claim, and a connected claim's peer id is admitted to that seat only.
  *
@@ -35,11 +35,14 @@
  *   seat available -> peer holds no seat -> claim + credential.
  * For a RECLAIM (rejoin-request, with a credential; allowed while locked, no password, and never held
  * back by the room failure limit):
- *   peer holds no seat -> credential is that seat's, in this session -> the seat is claimed-disconnected
- *   -> re-admit with a NEW credential (the presented one dies at once).
- * Milestone 5 rule: a seat whose player is still connected can't be reclaimed ('seat-unavailable';
- * nothing changes, no failure counted). Nothing in Milestone 5 needs a live seat taken over;
- * replacing a live connection, with liveness evidence and a grace period, is Milestone 7's to decide.
+ *   peer holds no seat -> credential is that seat's, in this session -> re-admit with a NEW credential
+ *   (the presented one dies at once).
+ * Milestone 7A.1: the credential is the authority, so a claim whose old transport still looks
+ * connected is taken over too (there is no liveness signal: a mobile player's reconnect usually
+ * arrives before the host learns the old connection died). The old peer stops being admitted in the
+ * same decision; the result's effects.replaced names it, so the caller closes its transport quietly
+ * (no session-ended: being replaced by your own reconnect is not a removal). The first valid reclaim
+ * wins and rotates; any other presenting the same credential afterwards gets 'invalid-credential'.
  * Failures count towards the per-peer failure limit: a bad password, an invalid credential, a malformed
  * request. Only a bad password also counts room-wide: the room limit exists to stop password guessing
  * across rotating peer ids, so a room without a password can't be throttled room-wide at all, and
@@ -56,10 +59,14 @@
  *   - disabling a claimed seat releases it like a reset (reason 'seat-disabled');
  *   - a player who leaves releases its seat (reason 'left');
  *   - a peer holds one seat at a time ('already-admitted');
- *   - Milestone 5: only a claimed-disconnected seat can be reclaimed, and every successful reclaim
- *     rotates the credential, so a copied credential works at most once and an old one never comes
- *     back. (The cost, a player stranded if the result carrying the new credential is lost, matters
- *     once a reconnecting client exists: Milestone 7.)
+ *   - every successful reclaim rotates the credential, so a copied credential works at most once and
+ *     an old one never comes back. (The cost, a player stranded if the result carrying the new
+ *     credential is lost, matters once a reconnecting client exists: Milestone 7.)
+ *
+ * Results. A successful requestAdmission returns { ok, seat, credential, effects }, effects being
+ * { disconnect: [], replaced: [peerId] } (replaced: the transport a reclaim took the seat from, at
+ * most one). effects are host-internal: protocol-v1's encodeJoinResult copies only seat and
+ * credential, so no peer id ever reaches a player.
  */
 import { createAttemptLimiter } from './admission-throttle.js';
 
@@ -240,7 +247,8 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
     /**
      * The one admission decision. `request` is a validated join-request ({ seatId, password? }) or
      * rejoin-request ({ seatId, credential }) from `peerId`, an ephemeral transport id (never
-     * authentication). Returns { ok: true, seat: { id, name }, credential, effects } or
+     * authentication). Returns { ok: true, seat: { id, name }, credential, effects: { disconnect,
+     * replaced } } or
      * { ok: false, reason } with a JOIN_REJECT_REASONS code (protocol-v1.js).
      */
     requestAdmission(peerId, request) {
@@ -255,11 +263,15 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
         if (admitted.has(peerId)) return reject('already-admitted', peerId);
         const seat = seats.get(request.seatId);
         if (!seat || !seat.claim || !sameString(seat.claim.credential, request.credential)) return reject('invalid-credential', peerId, { failure: 'peer' });
-        // Milestone 5: a seat whose player is still connected is not taken over (Milestone 7 decides).
-        if (seat.claim.connected) return reject('seat-unavailable', peerId);
+        // Milestone 7A.1: the credential is the authority, whether or not the claim's old transport
+        // still looks connected (a mobile reconnect usually arrives before the host notices the old
+        // one died). The old peer stops being admitted here, before anything else runs, so nothing it
+        // does later (a message, its link closing, peerDisconnected) can touch the new claim.
+        const replaced = seat.claim.connected && seat.claim.peerId !== peerId ? [seat.claim.peerId] : [];
+        for (const old of replaced) admitted.delete(old);
         const credential = generateCredential(cryptoObj); // rotated: the presented one dies now
         admit(seat, peerId, credential);
-        return { ok: true, seat: { id: seat.id, name: seat.name }, credential, effects: { disconnect: [] } };
+        return { ok: true, seat: { id: seat.id, name: seat.name }, credential, effects: { disconnect: [], replaced } };
       }
 
       if (request.kind !== 'join') return reject('malformed-request', peerId, { failure: 'peer' });
@@ -274,7 +286,7 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
       if (admitted.has(peerId)) return reject('already-admitted', peerId);
       const credential = generateCredential(cryptoObj);
       admit(seat, peerId, credential);
-      return { ok: true, seat: { id: seat.id, name: seat.name }, credential, effects: { disconnect: [] } };
+      return { ok: true, seat: { id: seat.id, name: seat.name }, credential, effects: { disconnect: [], replaced: [] } };
     },
 
     /** The peer's connection closed: its seat stays claimed (and reclaimable) but disconnected. */

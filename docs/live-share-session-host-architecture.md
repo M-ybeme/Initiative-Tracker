@@ -469,7 +469,7 @@ Milestone 5B is built in three reviewable stages:
   - **Disabling a claimed seat** releases it like a reset (`seat-disabled`).
   - **A player who leaves** releases its seat (`left`).
   - **A peer holds one seat at a time** (`already-admitted`).
-  - **Reclaim, Milestone 5 rule** (decided after the 5B.1 review; a current-stage safety rule, not necessarily the final reconnect policy):
+  - **Reclaim, Milestone 5 rule** (decided after the 5B.1 review; a current-stage safety rule, not necessarily the final reconnect policy). **Superseded by Milestone 7A.1 (§6.8):** a valid credential now also takes over a seat whose old transport still looks connected; rotation is unchanged.
     - **Only a `claimed-disconnected` seat can be reclaimed.** A seat whose player is still connected rejects a reclaim with `seat-unavailable`: nobody is disconnected, nothing about the seat changes, the credential isn't rotated and no failure is counted.
       - Nothing in Milestone 5 needs a live seat taken over: there is no reconnecting client yet.
       - Replacing a live connection, with liveness evidence and a grace period, is for Milestone 7 to decide.
@@ -599,7 +599,7 @@ Milestone 5B is built in three reviewable stages:
   - The store is the source: the Battle Map isn't asked to republish, and may be closed.
   - Waiting peers get the new admission state.
 - **On refusal:** `join-result { accepted: false, reason }`. The peer stays connected and unadmitted; nothing else changes.
-- **Reclaim** follows the Milestone 5 rule: disconnected seats only, with the credential rotated. A player keeps no credential and doesn't reconnect by itself (Milestone 7); the path exists at protocol level and is tested.
+- **Reclaim** follows the Milestone 5 rule: disconnected seats only, with the credential rotated. A player keeps no credential and doesn't reconnect by itself (Milestone 7); the path exists at protocol level and is tested. (Since 7A.1 a connected seat can be taken over too: §6.8.)
 
 **Leave versus losing the connection:**
 - **`leave` (admitted):**
@@ -943,6 +943,49 @@ The first thing a player does rather than watches: a player points at a spot on 
 - `live-share-player-view.spec.js`: its tap now pings (the one ping, a point only); pan and zoom still send nothing.
 - 12 deliberate breakages were each caught: the gate (accept and send), the admission check in the host, coordinate validation, the ping limit, the broadcast leaving out the sender, the broadcast's admission filter, tap/drag separation, expiry, clearing on session end, a ping becoming news to the DM's page, and the map bounds.
 
+### 6.8 Connected-seat takeover (Milestone 7A.1, 2026-12-03)
+
+The foundation for ordinary mobile reconnect. It replaces the Milestone 5 reclaim rule (§6.3). Milestone 7 is not complete: no product page sends a `rejoin-request` yet (7A.2), so the takeover is reachable only at protocol level and in tests.
+
+**The rule:** the credential is the authority.
+- A valid current credential reclaims its seat whether the old claim is `claimed-disconnected` or still `claimed`.
+- There is no liveness signal between host and player, so the host often learns of a dead mobile connection (ICE or SCTP failure, or the relay's `peer-left`) only after the reconnect has already arrived.
+- The first valid reclaim wins and rotates the credential. Anyone presenting the old credential afterwards, the old transport included, gets `invalid-credential`. Never `seat-unavailable`, never last-writer-wins: the model decides one request at a time.
+- Unchanged:
+  - a reclaim needs no password, works while the room is locked, and is not held back by the room-wide wrong-password limit;
+  - a wrong credential, or one for another seat, is `invalid-credential` and counts towards that peer's own failure limit, with no hint whether the seat exists, is connected or who holds it;
+  - a peer already holding a seat is `already-admitted`;
+  - leave, kick, reset, disable and session end make the credential useless at once, so a credential from before them takes nothing over.
+
+**The handoff** (admission.js, then session-players.js):
+1. In the one admission decision, the model stops admitting the old peer, rotates the credential and gives the claim to the new peer. A successful result carries `effects.replaced`, the old peer id (at most one). It is host-internal: `encodeJoinResult` copies only the seat and the credential, so no peer id reaches a player.
+2. The new peer gets the normal admission path: `join-result` with its new credential, `session-state`, then the snapshot and asset senders, which send it the current publication.
+3. The old peer is closed through the usual removal path, `disconnect`. It leaves both senders and the ping limiter, and its link is closed **at once and quietly**. No `session-ended` is sent: being replaced by your own reconnect is not a removal, so there is no fake kick, reset or end reason. Its page currently shows "Connection to the host was lost."; 7A.2 turns that into reconnecting.
+4. This happens before waiting peers are sent the new admission state, so the old link is never treated as a waiting peer.
+
+**Old-transport safety:**
+- Authorization follows the model, not the transport. From the model's decision on, the old peer is unadmitted: the gate refuses its pings, asset requests and anything else a seat allows, and refuses any game state to it, even before its link has closed and while it is still a sender member.
+- Its later close (`detach` → `peerDisconnected`) finds no admission for it, and the claim checks its peer id, so it changes nothing for the new owner.
+- The host page's `PeerLink.close()` reports the close synchronously, inside the takeover. That is handled and tested.
+- DM actions on the seat (kick, reset, disable) reach the new owner. The new owner's own leave releases the seat as before.
+
+**Diagnostics:** `players.replaced` counts transports closed this way. Counts only.
+
+**Tests:**
+- `tests/unit/live-share-admission.test.js`:
+  - A–G: takeover, old credential, concurrent reclaims, the old peer's late disconnect or leave, wrong seat with no oracle, locked room, invalidation by leave, kick, reset and disable;
+  - repeated rotation.
+- `tests/unit/live-share-seat-takeover.test.js` (session-players over fake links):
+  - sender membership and the current map and assets;
+  - no transport identity on the wire;
+  - the quiet close;
+  - the late and the synchronous re-entrant `detach`;
+  - concurrent reclaims;
+  - the handoff race (a ping, an asset request and a commit between the model's decision and the old link's cleanup);
+  - DM actions after a takeover;
+  - lock and password.
+- `tests/e2e/live-share-admission.spec.js`: the takeover on real peers over WebRTC.
+
 ## 7. Assets when the Battle Map isn't the WebRTC owner
 
 - **What's sent to the host:** only player-safe output, the same bytes players get today.
@@ -1151,6 +1194,14 @@ Refreshing the session host is the only refresh that threatens the room; a surfa
 | Player connections | Rebuilt: players reconnect through the relay and present their seat credentials (the §18 player flow) |
 | Current publications and assets | Rebuilt from open surfaces: the host broadcasts `host-hello`, surfaces offer again, and only missing assets move |
 | A publication whose surface is closed during the refresh | **Not recoverable in V1:** that surface shows "not available" until it reopens. Persisting publications in IndexedDB is an open decision, not in Milestone 5 or 7 by default |
+
+**Design correction (2026-12-03, before 7B): relay recovery is opt-in.** The relay and the static site are deployed and cached independently. An older host sends no explicit `end` frame, and an older player doesn't understand `host-away`. So a newer relay must not quietly change an ordinary host disconnect from immediate teardown to a recovery grace period:
+- a host registering the ordinary (legacy) way keeps today's behavior: when its socket closes, players get `host-left` / 4410 and the room is gone;
+- only a host that explicitly advertises recovery capability opts its room into grace and resume. Only those rooms get resume tokens, `host-away` and the `hostAway` welcome;
+- so 7B can deploy relay support safely before 7C opts sessions into recovery;
+- the exact generic signaling capability or version mechanism is decided in 7B.
+
+This replaces the Milestone 7 design pass's proposal that any host close without an `end` frame enters grace.
 
 ## 11. Player and DM UX across surfaces
 

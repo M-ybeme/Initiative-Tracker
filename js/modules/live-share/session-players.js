@@ -25,7 +25,9 @@
  *   - leave (a player's message): the seat is released (available again), the credential dies, the
  *     player is told 'left' and its link closed.
  *   - an unexpected close: the seat stays claimed-disconnected, its credential valid for a reclaim.
- *     No timer, no grace period, no automatic reconnect (Milestone 7).
+ *     No timer, no grace period, no automatic reconnect (Milestone 7A.2).
+ *   - a reclaim of a seat whose old transport is still open (Milestone 7A.1): the new peer gets the
+ *     seat, the old one is dropped from the senders and its link closed quietly (no session-ended).
  *
  * DM actions (kick, reset, disable, password, lock, seats) go through the model; whoever it says
  * must go is sent session-ended with the model's reason, dropped from the senders at once and closed
@@ -99,6 +101,7 @@ export function createSessionPlayers({
     lastProtocolError: null, // fixed strings only, never a peer's text
     messagesRefused: 0, // valid, but not allowed in the peer's state
     lastRefused: null,
+    replaced: 0, // transports closed because a reclaim took their seat (7A.1)
     // Map pings (counts only: never a point, a seat or a payload).
     pings: { accepted: 0, limited: 0, refused: 0 }, // refused: no map shared, or the point is off the map
   };
@@ -143,7 +146,8 @@ export function createSessionPlayers({
   }
 
   // A peer the model removed (or that left): no more gameplay traffic, told why, then closed.
-  function disconnect(peer, reason) {
+  // { now: true } closes at once: a quiet close (no reason) has no message to wait for.
+  function disconnect(peer, reason, { now = false } = {}) {
     if (peer.closing) return;
     peer.closing = true;
     pingLimit.clear(peer.id);
@@ -153,6 +157,7 @@ export function createSessionPlayers({
       const encoded = encodeSessionEnded(reason);
       if (encoded.ok) send(peer, 'session-ended', encoded.text);
     }
+    if (now) return peer.link.close();
     peer.closeTimer = setTimer(() => {
       peer.closeTimer = null;
       peer.link.close();
@@ -168,6 +173,7 @@ export function createSessionPlayers({
 
   function handleAdmission(peer, message) {
     const result = admission.requestAdmission(peer.id, admissionRequestOf(message));
+    // join-result carries the seat and the credential only (encodeJoinResult), never result.effects.
     const encoded = encodeJoinResult(result);
     if (encoded.ok) send(peer, 'join-result', encoded.text);
     if (!result.ok) return;
@@ -178,6 +184,19 @@ export function createSessionPlayers({
     peer.lastAdmissionText = null;
     snapshots.addPeer(peer.id, gated(peer));
     assets.addPeer(peer.id, gated(peer));
+    // Milestone 7A.1: a reclaim that took the seat from a transport still open here. The model already
+    // gave the seat to this peer and no longer admits the old one (the gate refuses it everything but
+    // admission messages from that moment); it leaves the senders and is closed now, quietly: no
+    // session-ended, since being replaced by your own reconnect is not a removal. Before the
+    // admission-state refresh, so it isn't sent that as a waiting peer. Its link's close callback
+    // (detach) then finds a peer the model no longer admits, so it changes no seat.
+    for (const oldId of result.effects.replaced || []) {
+      const old = peers.get(oldId);
+      if (old && old !== peer) {
+        stats.replaced += 1;
+        disconnect(old, null, { now: true });
+      }
+    }
     refreshAdmissionState(); // that seat is no longer available to the others
   }
 

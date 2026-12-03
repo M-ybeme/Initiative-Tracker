@@ -270,7 +270,7 @@ describe('room lock', () => {
   });
 });
 
-describe('reclaim (Milestone 5: disconnected seats only, credential rotated)', () => {
+describe('reclaim (credential rotated; Milestone 7A.1: a connected claim is taken over too)', () => {
   let t;
   let a;
   let first;
@@ -283,7 +283,7 @@ describe('reclaim (Milestone 5: disconnected seats only, credential rotated)', (
   it('a claimed-disconnected seat is reclaimed with a NEW credential; the old one dies at once', () => {
     t.model.peerDisconnected('p1');
     const back = t.model.requestAdmission('p2', rejoin(a, first.credential));
-    expect(back).toEqual({ ok: true, seat: { id: a, name: 'A' }, credential: expect.stringMatching(CREDENTIAL_PATTERN), effects: { disconnect: [] } });
+    expect(back).toEqual({ ok: true, seat: { id: a, name: 'A' }, credential: expect.stringMatching(CREDENTIAL_PATTERN), effects: { disconnect: [], replaced: [] } });
     expect(back.credential).not.toBe(first.credential);
     expect(t.model.credentialValid(a, back.credential)).toBe(true); // the only valid one now
     expect(t.model.credentialValid(a, first.credential)).toBe(false);
@@ -296,19 +296,101 @@ describe('reclaim (Milestone 5: disconnected seats only, credential rotated)', (
     expect(again.credential).not.toBe(back.credential); // rotated every time
   });
 
-  it('a seat whose player is still connected is not taken over: seat-unavailable, and nothing changes', () => {
-    const before = { seats: JSON.stringify(t.model.seats()), diag: t.model.diagnostics() };
-    for (let i = 0; i < 3; i++) {
-      expect(t.model.requestAdmission(`thief${i}`, rejoin(a, first.credential))).toEqual({ ok: false, reason: 'seat-unavailable' });
+  it('A: a valid credential takes over a seat whose old transport still looks connected: rotated, moved, old peer named', () => {
+    expect(t.model.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p1' });
+    const back = t.model.requestAdmission('p2', rejoin(a, first.credential));
+    expect(back).toEqual({ ok: true, seat: { id: a, name: 'A' }, credential: expect.stringMatching(CREDENTIAL_PATTERN), effects: { disconnect: [], replaced: ['p1'] } });
+    expect(back.credential).not.toBe(first.credential);
+    expect(t.model.credentialValid(a, back.credential)).toBe(true);
+    expect(t.model.credentialValid(a, first.credential)).toBe(false);
+    expect(t.model.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p2' });
+    expect(t.model.admittedSeat('p2')).toBe(a);
+    expect(t.model.admittedSeat('p1')).toBeNull(); // the old transport is no longer admitted, at once
+    expect(t.model.diagnostics()).toMatchObject({ admitted: 1, seats: { claimed: 1 } });
+  });
+
+  it('B: the old credential is dead after a takeover: invalid-credential, never seat-unavailable; the new owner keeps the seat', () => {
+    const back = t.model.requestAdmission('p2', rejoin(a, first.credential));
+    for (const peer of ['p3', 'p1']) {
+      expect(t.model.requestAdmission(peer, rejoin(a, first.credential))).toEqual({ ok: false, reason: 'invalid-credential' });
     }
-    expect(JSON.stringify(t.model.seats())).toBe(before.seats);
-    expect(t.model.admittedSeat('p1')).toBe(a);
-    expect(t.model.credentialValid(a, first.credential)).toBe(true); // not rotated by a failed reclaim
-    // Only the intended request accounting: rejected and lastRejection; no failure towards any limit.
-    expect(t.model.diagnostics()).toMatchObject({ ...before.diag, rejected: before.diag.rejected + 3, lastRejection: 'seat-unavailable' });
-    for (let i = 0; i < 10; i++) t.model.requestAdmission('thief0', rejoin(a, first.credential)); // no failures piling up
+    expect(t.model.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p2' });
+    expect(t.model.credentialValid(a, back.credential)).toBe(true);
+  });
+
+  it('C: two peers presenting the same credential: exactly one wins (the first), the other is invalid-credential', () => {
+    const results = ['p2', 'p3'].map((peer) => [peer, t.model.requestAdmission(peer, rejoin(a, first.credential))]);
+    expect(results.filter(([, r]) => r.ok).map(([peer]) => peer)).toEqual(['p2']);
+    expect(results[1][1]).toEqual({ ok: false, reason: 'invalid-credential' });
+    expect(t.model.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p2' });
+    expect(t.model.admittedSeat('p3')).toBeNull();
+    // The winner's credential is the only one; a later reclaim with it moves the seat again (rotated).
+    const third = t.model.requestAdmission('p3', rejoin(a, results[0][1].credential));
+    expect(third).toMatchObject({ ok: true, effects: { replaced: ['p2'] } });
+    expect(t.model.requestAdmission('p4', rejoin(a, results[0][1].credential)).reason).toBe('invalid-credential');
+  });
+
+  it('D: the replaced peer disconnecting or leaving later changes nothing for the new owner', () => {
+    const back = t.model.requestAdmission('p2', rejoin(a, first.credential));
     t.model.peerDisconnected('p1');
-    expect(t.model.requestAdmission('thief0', rejoin(a, first.credential)).ok).toBe(true); // not throttled
+    expect(t.model.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p2' });
+    expect(t.model.peerLeft('p1')).toEqual({ disconnect: [] });
+    expect(t.model.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p2' });
+    expect(t.model.admittedSeat('p2')).toBe(a);
+    expect(t.model.credentialValid(a, back.credential)).toBe(true);
+    // The new owner's own disconnect still works as before.
+    t.model.peerDisconnected('p2');
+    expect(t.model.seats()[0]).toMatchObject({ state: 'claimed-disconnected', peerId: null });
+    expect(t.model.requestAdmission('p5', rejoin(a, back.credential)).ok).toBe(true);
+  });
+
+  it('E: a valid credential of one seat reclaims no other seat, whatever that seat\'s state: invalid-credential (no oracle)', () => {
+    const b = t.model.createSeat('B');
+    const c = t.model.createSeat('C');
+    const d = t.model.createSeat('D');
+    t.model.requestAdmission('pb', join(b)); // claimed
+    t.model.requestAdmission('pc', join(c));
+    t.model.peerDisconnected('pc'); // claimed-disconnected
+    t.model.disableSeat(d);
+    const before = JSON.stringify(t.model.seats());
+    for (const seat of [b, c, d, 's999']) expect(t.model.requestAdmission('p9', rejoin(seat, first.credential))).toEqual({ ok: false, reason: 'invalid-credential' });
+    expect(JSON.stringify(t.model.seats())).toBe(before);
+    expect(t.model.credentialValid(a, first.credential)).toBe(true); // a failed reclaim rotates nothing
+  });
+
+  it('F: a takeover works while the room is locked and needs no password', () => {
+    t.model.setPassword('secret');
+    t.model.setLocked(true);
+    expect(t.model.requestAdmission('p2', join(t.model.createSeat('B'), 'secret')).reason).toBe('room-locked');
+    const back = t.model.requestAdmission('p3', rejoin(a, first.credential));
+    expect(back).toMatchObject({ ok: true, seat: { id: a }, effects: { replaced: ['p1'] } });
+  });
+
+  it('G: once leave, kick, reset or disable released the seat, its former credential takes nothing over', () => {
+    for (const op of ['peerLeft', 'kickSeat', 'resetSeat', 'disableSeat']) {
+      const m = setup().model;
+      const s = m.createSeat('S');
+      const c = m.requestAdmission('q1', join(s)).credential;
+      if (op === 'peerLeft') m.peerLeft('q1');
+      else m[op](s);
+      if (op === 'disableSeat') m.enableSeat(s);
+      m.requestAdmission('q2', join(s)); // someone else holds the seat now
+      expect(m.requestAdmission('q3', rejoin(s, c)), op).toEqual({ ok: false, reason: 'invalid-credential' });
+      expect(m.seats()[0], op).toMatchObject({ state: 'claimed', peerId: 'q2' });
+    }
+  });
+
+  it('a takeover rotates per success: one stolen credential works at most once, and every holder of an old one is refused', () => {
+    const seen = new Set([first.credential]);
+    let current = first.credential;
+    for (let i = 2; i < 6; i++) {
+      const r = t.model.requestAdmission(`p${i}`, rejoin(a, current));
+      expect(r.ok).toBe(true);
+      expect(seen.has(r.credential)).toBe(false);
+      seen.add(r.credential);
+      current = r.credential;
+    }
+    for (const old of [...seen].filter((c) => c !== current)) expect(t.model.requestAdmission('late', rejoin(a, old)).reason).toBe('invalid-credential');
   });
 
   it('a wrong credential on a disconnected seat still fails, and rotates nothing', () => {

@@ -363,14 +363,26 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     expect(back.last('surface-snapshot').revision).toBe(5);
   });
 
-  it('a reclaim of a seat whose player is still connected is refused and changes nothing', () => {
+  // Milestone 7A.1 (the full cases: live-share-seat-takeover.test.js).
+  it('a valid reclaim of a seat whose player still looks connected takes it over: the old link is closed quietly', () => {
     const { seats, links } = three();
     const credential = links[0].last('join-result').credential;
-    const thief = connect('px');
-    thief.receive(rejoin(seats[0], credential));
-    expect(thief.last('join-result')).toMatchObject({ accepted: false, reason: 'seat-unavailable' });
-    expect(links[0].closed).toBe(false);
-    expect(players.peerState('pa')).toBe('admitted');
+    const before = links[0].sent.length;
+    const back = connect('px');
+    back.receive(rejoin(seats[0], credential));
+    expect(back.last('join-result')).toMatchObject({ accepted: true, seat: { id: seats[0] } });
+    expect(back.last('surface-snapshot').revision).toBe(3);
+    expect(links[0].closed).toBe(true);
+    expect(links[0].sent.slice(before)).toEqual([]);
+    expect(players.peerState('px')).toBe('admitted');
+    expect(players.peerState('pa')).toBe('unadmitted');
+    players.detach('pa');
+    expect(players.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'px' });
+    // A wrong credential still takes nothing over.
+    const thief = connect('py');
+    thief.receive(rejoin(seats[1], credential));
+    expect(thief.last('join-result')).toMatchObject({ accepted: false, reason: 'invalid-credential' });
+    expect(links[1].closed).toBe(false);
     expect(gameplayOf(thief)).toEqual([]);
   });
 
