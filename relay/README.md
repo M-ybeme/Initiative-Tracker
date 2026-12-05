@@ -137,6 +137,28 @@ pc.onicecandidate = (e) => (e.candidate ? n++ : console.log('candidates gathered
 await pc.setLocalDescription(await pc.createOffer());
 ```
 
+## Host recovery (Milestone 7B, opt-in)
+
+A host may ask for a **recovery room** with `?role=host&recover=1`. Without it (every host before 7B,
+and the production Live Share page until 7C) a room is a legacy room and nothing below applies: when
+the host leaves, players get `host-left` / 4410 at once and the room is gone.
+
+| Direction | Frame |
+| --- | --- |
+| relay → host | `{type:'registered', version, resumeToken, graceMs}` (recovery rooms) |
+| host → relay | `{type:'end'}`: the session is over on purpose (immediate; also accepted from legacy hosts) |
+| relay → player | `{type:'host-away', graceMs}`: the host's socket closed without `end`; the room waits `graceMs` |
+| relay → player | `{type:'welcome', peerId, version, hostAway}` (recovery rooms) |
+| host → relay | `{type:'resume', token}`: the first frame on `?role=host&resume=1` |
+| relay → host | `{type:'resumed', version, resumeToken, graceMs}`, then `peer-joined` for every connected player |
+
+Close codes: 4403 resume refused (any reason), 4408 host did not return in time, 4411 host replaced by
+a resume. The token is 256 random bits; the relay keeps only its SHA-256 and rotates it on every resume.
+Player signals while the host is away are dropped. After `end` or an expired grace the room id is
+refused for 15 minutes. Durations are `RELAY_RECOVERY` in `room-core.mjs` (grace 60 s). The Cloudflare
+relay stores the room's record (never the token) in Durable Object storage and ends grace with an
+alarm. Details: the session-host ADR, §6.11.
+
 ## Running locally
 
 ```bash
@@ -167,6 +189,8 @@ npx wrangler@4 dev --port 8787       # same URL, same protocol, Durable Objects 
 npx vitest run tests/unit/live-share-relay.test.js tests/unit/live-share-protocol.test.js \
   tests/unit/live-share-peer-link.test.js tests/unit/live-share-turn.test.js \
   tests/integration/live-share-node-relay.test.js
+# Milestone 7B host recovery: room logic, the Durable Object (fake storage), real WebSockets, clients
+npx vitest run tests/unit/live-share-relay-recovery.test.js tests/unit/live-share-relay-worker.test.js   tests/integration/live-share-relay-recovery.test.js tests/unit/live-share-signaling-recovery.test.js
 npx playwright test tests/e2e/live-share-networking.spec.js tests/e2e/live-share-mdns.spec.js
 ```
 

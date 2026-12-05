@@ -1115,6 +1115,58 @@ The host sends its snapshot and asset answers only after the `join-result`, each
 - `tests/e2e/live-share-admission.spec.js`: the 7A.1 takeover's old page now ends on "can no longer be restored".
 - **Not tested in a browser:** `room-full` during a reconnect. Filling all 8 relay places with an old link still holding one isn't deterministic in the harness; the classification is unit-tested.
 
+### 6.11 Relay host recovery primitives (Milestone 7B, 2026-12-05)
+
+7B adds a second relay lifecycle, the generic part of host refresh: a room can outlive its host's socket for a short grace period, and the host can take the same room back. **The production Live Share host does not use it yet:** `live-share-host.js` still creates `new HostSession({ relayUrl, linkOptions })`, registers a legacy room, and a refresh or close still ends the session at once (pagehide is unchanged). 7C will opt in, together with the host's `sessionStorage`, seat restore and the product UI.
+
+**Before 7B (the legacy lifecycle, unchanged):** `?role=host` registers (`registered {version}`); a second host gets 4409; a peer needs a host (4404), up to 8 (4503), gets `welcome {peerId, version}` and the host `peer-joined`; when the host's socket closes every peer gets `host-left` and 4410 at once, and the room id is free again. The Node relay forgets an empty room; the Durable Object kept nothing.
+
+**Opt-in, per room, at registration.** `?role=host&recover=1` (a generic, non-secret capability; the value is a version, only `1` exists). A room's mode is fixed by its first host registration: a peer can't ask for a mode (400), and no later socket can turn a legacy room into a recovery room. A relay without 7B ignores the parameter and registers a legacy room, and the client sees no token (`resumeToken` null). So every deployment order is safe: an old host or `recovery: false` gets the legacy lifecycle from a new relay; a new host gets the legacy lifecycle from an old relay.
+
+**Room lifecycle** (room-core.mjs `PHASE`): `idle` → `legacy-active` → `idle` for legacy rooms; `idle` → `recovery-active` ⇄ `recovery-host-away` → `ended` (tombstone) → `idle` for recovery rooms. The room logic stays synchronous (SHA-256 is a small synchronous implementation, `relay/sha256.mjs`, checked against `node:crypto`), so every race has exactly one winner in arrival order.
+
+| Event | Legacy room | Recovery room |
+| --- | --- | --- |
+| registration | `registered {version}` | `registered {version, resumeToken, graceMs}` |
+| host socket closes, no `end` | peers `host-left` + 4410, room gone | **host away**: peers stay, get `host-away {graceMs}`; deadline `now + hostGraceMs` |
+| host sends `{type:'end'}` | same as a close (peers `host-left` + 4410), no tombstone | at once: peers `host-left` + 4410, token forgotten, tombstone; no grace |
+| new peer | `welcome {peerId, version}` | `welcome {peerId, version, hostAway}`; counts toward the 8 |
+| peer signal, host away | (no such state) | dropped; never queued |
+| ordinary host registration | 4409 while a host is there | 4409 while active, away or ended (no hijack) |
+| grace deadline | | peers closed 4408 (no `host-left`), token forgotten, tombstone |
+
+**Resume capability:** 32 random bytes, base64url (43 characters). The relay keeps only its SHA-256 (hex) and compares digests without an early exit. The token is sent only to the host, in `registered` and `resumed`; never in a URL, a peer message, a log, the counters or storage. It is scoped to one room and means nothing about seats or admission.
+
+**Resume handshake:** `?role=host&resume=1`, then the first frame must be exactly `{type:'resume', token}` (strict: two keys, a 43-character base64url string; anything else, oversized, binary or malformed is refused). Until then the socket is not the host: it gets no peer signals or `peer-joined`, can't signal, can't end. A socket that sends nothing is refused after `resumeHandshakeMs` (5 s); at most 4 wait per room. On a valid current token, while the room is active or away and before the deadline:
+1. grace is cancelled; the socket becomes the host;
+2. a new token is issued and only its verifier kept: the presented token is dead at once (a second, concurrent attempt with it loses; there is no last-writer-wins);
+3. `resumed {version, resumeToken, graceMs}`, then `peer-joined` once for every peer connected **now** (peers that joined during the grace included, those that left excluded). No `host-back`: the host's fresh offers are the signal.
+
+Every refusal (wrong, old or foreign token, unknown, legacy, ended or expired room, a malformed frame, the handshake timeout) is the same close, **4403 `resume refused`**: no oracle beyond what the join URL already reveals.
+
+**Half-open old host:** a valid resume may replace a host socket that still looks attached. The old socket is retired first (its ownership entry removed) and closed 4411 `host replaced`; peers hear nothing. Its later close callback finds no ownership and changes nothing, so the room never falls back into grace. The same holds for a host that sent `end`.
+
+**Deadline vs resume:** every room operation first runs what is due by the clock, so the clock decides, not timer order. A resume before `graceUntil` wins and the old timer or alarm then finds nothing due; at or after `graceUntil` the expiry wins, even if the timer hasn't fired yet, and the resume is refused.
+
+**Tombstone** (15 min, `tombstoneMs`): after an explicit `end` or an expired grace of a recovery room, the id refuses hosts (4409), peers (4410) and resumes (4403), so nobody can take over a room whose players may still hold the join link. Product rooms always get a new random id; there is no room-id reuse feature. Legacy rooms get no tombstone (their behavior is unchanged).
+
+**Configuration** (`RELAY_RECOVERY` in room-core.mjs, injectable for tests): `hostGraceMs` 60 s (the relay tells clients the authoritative value), `resumeHandshakeMs` 5 s, `tombstoneMs` 15 min, `maxPendingResumes` 4.
+
+**Node relay:** one timer per room, re-armed to `room.nextDeadline()` after every event; a room in grace or tombstone is kept with no sockets and forgotten once idle and empty; tombstones are bounded (`maxTombstones`, default 10 000, oldest dropped first). Timers are cleared on shutdown.
+
+**Cloudflare Durable Object:** active sockets keep the object alive (plain, non-hibernating WebSockets), but a recovery room with zero peers during its grace may be evicted. So the room's durable record is stored under `room` (`{v:1, phase:'active', verifier}`, `{…'away', verifier, graceUntil}` or `{…'ended', endedUntil}`; never the token, sockets or game state) and the next deadline is the object's alarm. The constructor restores the record inside `blockConcurrencyWhile` (an `active` record means the runtime lost the host without a close: grace starts then), and runs what is already due. The alarm handler only runs what is due by the stored deadlines, so a stale alarm after a resume does nothing. Legacy rooms store nothing and set no alarm. Durable Object output gates hold outgoing messages until pending writes are confirmed, so a host can't receive a token whose verifier wasn't stored. Tested two ways. The automated tests use a fake context (storage, alarms, a new instance over the same storage for eviction); there is no workerd/Miniflare in the repository. **Validated once on the real runtime (2026-12-05, `npx wrangler@4 dev`, Wrangler 4.171.0, this `wrangler.toml` unchanged, storage persisted to a temporary directory):** recovery registration (60 s), `host-away` with the peer kept, hijack refused, a new peer during grace, resume with rotation, replay of the current peer only, signaling after resume, the old token refused, expiry by the real alarm (peer 4408, 67 ms after the deadline, then a tombstone), explicit End (immediate 4410, token dead, tombstone), and a legacy room unchanged (4410 at once, id free again). Then workerd itself was stopped and started again over the same storage: a zero-peer away room resumed from its stored record, and the persisted alarm of an untouched away room fired in the new process with no request and expired it. The stored records held only `{v, phase, verifier, graceUntil}` or `{v, phase, endedUntil}` and no token bytes; legacy rooms stored nothing; the logs held no token, verifier or query string. Not forced: eviction of a live object while the process keeps running (`wrangler dev` offers no switch for it); a process restart is the stronger re-instantiation. That run found one bug the fake context could not: workerd refuses an entrypoint module that exports anything but handlers and Durable Object classes, so the storage key constant moved to room-core.mjs (`DURABLE_RECORD_KEY`), and a unit test now pins the entrypoint's exports.
+
+**Client primitives (for 7C):**
+- `SignalingClient({recover: true})` keeps `resumeToken` and `graceMs` in memory; `SignalingClient({resumeToken})` resumes (token in the first frame, rotated token replaces it; a `registered` answer means an old relay made a new room: refused). `end()` sends `{type:'end'}`, then closes. Peers get `host-away {graceMs}` and `ready {hostAway}`. New close codes: 4403 `resume-refused`, 4408 `host-expired`, 4411 `host-replaced`.
+- `HostSession({recovery})`, default false; `resume({roomId, resumeToken})`; `resumeToken` and `graceMs` getters (never in events); `end()` uses the explicit end. `ready` carries `{resumed}`. The resumed session knows only peer ids; links are prepared through the normal `peer-joined` path.
+- Nothing is written to `sessionStorage`; no protocol-v1 message is added; no product copy or state handles `host-away` yet.
+
+**Counters** (aggregate only, `createRelayStats`, the Node relay's `stats`): `recoveryRoomsRegistered`, `hostAwayTransitions`, `resumesAccepted`, `resumesRefused`, `graceExpired`, `explicitEnds`, `signalsDroppedHostAway`.
+
+**Known limits:** grace and tombstone rooms are bounded by time (and tombstones by count on Node), not by a per-client creation limit (connection-attempt limits are Milestone 8). A recovery host ejected for a protocol violation (rate, size, malformed frame) enters grace like any other unexpected loss.
+
+**Tests:** `live-share-relay-recovery.test.js` (room logic, A–T, races, restore), `live-share-relay-worker.test.js` (the Durable Object with fake storage and eviction), `live-share-relay-recovery.test.js` in `tests/integration` (real WebSockets: the Node relay with a shortened grace, SignalingClient and HostSession), `live-share-signaling-recovery.test.js` (client primitives and a source check that the production pages don't opt in), and the session-host spec's 7B boundary test (the production host's relay URL and frames, and a close ending the room with no `host-away`).
+
 ## 7. Assets when the Battle Map isn't the WebRTC owner
 
 - **What's sent to the host:** only player-safe output, the same bytes players get today.
@@ -1328,7 +1380,7 @@ Refreshing the session host is the only refresh that threatens the room; a surfa
 - a host registering the ordinary (legacy) way keeps today's behavior: when its socket closes, players get `host-left` / 4410 and the room is gone;
 - only a host that explicitly advertises recovery capability opts its room into grace and resume. Only those rooms get resume tokens, `host-away` and the `hostAway` welcome;
 - so 7B can deploy relay support safely before 7C opts sessions into recovery;
-- the exact generic signaling capability or version mechanism is decided in 7B.
+- the exact generic signaling capability or version mechanism is decided in 7B: `?role=host&recover=1` at registration (§6.11).
 
 This replaces the Milestone 7 design pass's proposal that any host close without an `end` frame enters grace.
 

@@ -5,7 +5,8 @@
  *
  *   node relay/node-relay.mjs [--port 8787]
  *
- * GET /health answers "ok"; WebSocket upgrades go to /rooms/<roomId>?role=host|peer.
+ * GET /health answers "ok"; WebSocket upgrades go to /rooms/<roomId>?role=host|peer (a host may add
+ * &recover=1 or &resume=1: room-core.mjs, Milestone 7B).
  * GET /turn-credentials is the same TURN credential endpoint as the Cloudflare relay
  * (turn-credentials.mjs). It reads TURN_KEY_ID/TURN_KEY_API_TOKEN (real Cloudflare TURN) or
  * DEV_TURN_URLS/DEV_TURN_USERNAME/DEV_TURN_CREDENTIAL (a local TURN server) from the environment;
@@ -15,7 +16,7 @@
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
-import { RelayRoom, RELAY_LIMITS, parseRoomRequest } from './room-core.mjs';
+import { RelayRoom, RELAY_LIMITS, RELAY_RECOVERY, PHASE, createRelayStats, parseRoomRequest } from './room-core.mjs';
 import { handleTurnCredentialRequest } from './turn-credentials.mjs';
 
 // The development origins of cloudflare/wrangler.toml's ALLOWED_ORIGINS (a unit test checks they agree).
@@ -27,11 +28,57 @@ export function startRelay({
   port = 8787,
   host,
   limits = RELAY_LIMITS,
+  recovery = RELAY_RECOVERY,
+  // Ended recovery rooms kept as tombstones at once (memory bound); the oldest goes first.
+  maxTombstones = 10000,
+  now = () => Date.now(),
   turnEnv = process.env,
   allowedOrigins = process.env.LIVE_SHARE_ALLOWED_ORIGINS || DEV_ALLOWED_ORIGINS,
   fetchImpl = globalThis.fetch,
 } = {}) {
   const rooms = new Map(); // roomId -> RelayRoom
+  const timers = new Map(); // roomId -> timeout for the room's next deadline
+  const tombstones = new Set(); // roomIds in PHASE.ENDED, oldest first
+  const stats = createRelayStats();
+
+  // After anything that may change a room: arm its next deadline (grace, tombstone, resume
+  // handshake), track tombstones, and forget the room once nothing is left to keep.
+  const sync = (roomId, room) => {
+    clearTimeout(timers.get(roomId));
+    timers.delete(roomId);
+    if (rooms.get(roomId) !== room) return;
+    if (room.phase === PHASE.ENDED) {
+      tombstones.delete(roomId);
+      tombstones.add(roomId);
+      while (tombstones.size > maxTombstones) {
+        const oldest = tombstones.values().next().value;
+        tombstones.delete(oldest);
+        const old = rooms.get(oldest);
+        if (old && old.phase === PHASE.ENDED) {
+          clearTimeout(timers.get(oldest));
+          timers.delete(oldest);
+          rooms.delete(oldest);
+        }
+      }
+      if (rooms.get(roomId) !== room) return;
+    } else {
+      tombstones.delete(roomId);
+    }
+    if (room.isEmpty) {
+      rooms.delete(roomId);
+      return;
+    }
+    const deadline = room.nextDeadline();
+    if (deadline !== null) {
+      const timer = setTimeout(() => {
+        timers.delete(roomId);
+        room.onDeadline();
+        sync(roomId, room);
+      }, Math.max(0, deadline - now()));
+      timer.unref?.();
+      timers.set(roomId, timer);
+    }
+  };
 
   const server = http.createServer((req, res) => {
     const path = String(req.url || '').split('?')[0];
@@ -70,7 +117,7 @@ export function startRelay({
     wss.handleUpgrade(req, socket, head, (ws) => {
       let room = rooms.get(parsed.roomId);
       if (!room) {
-        room = new RelayRoom({ limits });
+        room = new RelayRoom({ limits, recovery, now, stats });
         rooms.set(parsed.roomId, room);
       }
       const conn = {
@@ -79,12 +126,16 @@ export function startRelay({
       };
       const cleanup = () => {
         room.leave(conn);
-        if (room.isEmpty && rooms.get(parsed.roomId) === room) rooms.delete(parsed.roomId);
+        sync(parsed.roomId, room);
       };
-      ws.on('message', (data, isBinary) => room.receive(conn, isBinary ? data : data.toString('utf8')));
+      ws.on('message', (data, isBinary) => {
+        room.receive(conn, isBinary ? data : data.toString('utf8'));
+        sync(parsed.roomId, room);
+      });
       ws.on('close', cleanup);
       ws.on('error', cleanup);
-      if (!room.join(conn, parsed.role) && room.isEmpty) rooms.delete(parsed.roomId);
+      room.join(conn, parsed.role, parsed.mode);
+      sync(parsed.roomId, room);
     });
   });
 
@@ -94,8 +145,11 @@ export function startRelay({
       resolve({
         port: server.address().port,
         rooms,
+        stats,
         close: () =>
           new Promise((done) => {
+            for (const timer of timers.values()) clearTimeout(timer);
+            timers.clear();
             for (const client of wss.clients) client.terminate();
             wss.close();
             server.close(() => done());

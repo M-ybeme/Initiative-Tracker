@@ -5,15 +5,26 @@
  * the Durable Object holds that room's WebSockets and runs the shared room logic in
  * ../room-core.mjs, exactly as the local Node relay does.
  *
- * Milestone 0 keeps room state in memory and uses plain (non-hibernating) WebSockets: a room
- * lives only while its sockets are open, which is all signaling needs. Hibernation, room
- * lifetime/grace periods and connection-attempt limits are later milestones (7 and 8).
+ * Sockets are plain (non-hibernating) WebSockets held in memory: while any socket is open the object
+ * stays alive. Legacy rooms store nothing and live only while their sockets are open.
+ *
+ * Milestone 7B, recovery rooms (opt-in, room-core.mjs): the room's durable record (recovery phase,
+ * the resume token's SHA-256 verifier, the grace deadline or the tombstone's end; never the raw token,
+ * never sockets or game state) is kept in Durable Object storage under RECORD_KEY, and the room's next
+ * deadline is the object's alarm. So a recovery host that leaves a room with no peers can resume it
+ * even if the object was evicted meanwhile: the constructor restores the record, and the alarm ends
+ * the grace (or the tombstone) at the stored time. Durable Object output gates hold outgoing messages
+ * until pending storage writes are confirmed, so a host never receives a token whose verifier was not
+ * stored. Hibernation and connection-attempt limits remain Milestone 8.
  *
  * `GET /turn-credentials` is a separate, stateless route (../turn-credentials.mjs): it mints
  * short-lived Cloudflare Realtime TURN credentials from the TURN_KEY_ID / TURN_KEY_API_TOKEN Wrangler
  * secrets. It never touches the Durable Objects, and TURN traffic itself never passes through here.
  */
-import { RelayRoom, parseRoomRequest } from '../room-core.mjs';
+import { RelayRoom, RELAY_RECOVERY, DURABLE_RECORD_KEY as RECORD_KEY, createRelayStats, parseRoomRequest } from '../room-core.mjs';
+
+// The Worker entrypoint may export only handlers and Durable Object classes (workerd refuses to load a
+// module whose entrypoint exports anything else), so shared constants live in room-core.mjs.
 import { handleTurnCredentialRequest, isAllowedOrigin } from '../turn-credentials.mjs';
 
 export default {
@@ -50,10 +61,24 @@ export default {
 // authentication (non-browser clients can set it).
 
 export class RelayRoomObject {
-  constructor(ctx, env) {
+  // The runtime passes (ctx, env); `options` exists for tests (a fake clock, short durations).
+  constructor(ctx, env, { now = () => Date.now(), recovery = RELAY_RECOVERY } = {}) {
     this.ctx = ctx;
     this.env = env;
-    this.room = new RelayRoom();
+    this.stats = createRelayStats();
+    this.room = new RelayRoom({ now, recovery, stats: this.stats });
+    this.written = null; // JSON of the stored record (null: nothing stored)
+    this.alarmAt = null; // the alarm this object last set (undefined: unknown, set it again)
+    this.syncing = Promise.resolve();
+    ctx.blockConcurrencyWhile(async () => {
+      const record = await ctx.storage.get(RECORD_KEY);
+      if (record) {
+        this.written = JSON.stringify(record);
+        this.alarmAt = undefined;
+        this.room.restore(record);
+      }
+      await this.writeState();
+    });
   }
 
   async fetch(request) {
@@ -62,13 +87,24 @@ export class RelayRoomObject {
 
     const [client, server] = Object.values(new WebSocketPair());
     server.accept();
+    this.attach(server, parsed);
+    return new Response(null, { status: 101, webSocket: client });
+  }
 
+  /** Wire one accepted server-side WebSocket into the room. */
+  attach(server, parsed) {
     const conn = {
       send: (text) => server.send(text),
       close: (code, reason) => server.close(code, reason),
     };
-    const cleanup = () => this.room.leave(conn);
-    server.addEventListener('message', (event) => this.room.receive(conn, event.data));
+    const cleanup = () => {
+      this.room.leave(conn);
+      this.sync();
+    };
+    server.addEventListener('message', (event) => {
+      this.room.receive(conn, event.data);
+      this.sync();
+    });
     server.addEventListener('close', () => {
       cleanup();
       // Complete the closing handshake (older compatibility dates do not reply automatically).
@@ -77,8 +113,36 @@ export class RelayRoomObject {
       } catch {}
     });
     server.addEventListener('error', cleanup);
-    this.room.join(conn, parsed.role);
+    this.room.join(conn, parsed.role, parsed.mode);
+    this.sync();
+  }
 
-    return new Response(null, { status: 101, webSocket: client });
+  // The stored deadline came due (or an older alarm fired late: then nothing is due and nothing happens).
+  async alarm() {
+    this.alarmAt = undefined; // a fired alarm is gone; set the next one again if there is one
+    this.room.onDeadline();
+    await this.sync();
+  }
+
+  /** Persist the room's durable record and alarm after a change (writes are serialized, in order). */
+  sync() {
+    this.syncing = this.syncing.then(() => this.writeState()).catch((error) => console.warn(`relay storage: ${error && error.name}`));
+    return this.syncing;
+  }
+
+  async writeState() {
+    const record = this.room.durableRecord();
+    const text = record ? JSON.stringify(record) : null;
+    if (text !== this.written) {
+      this.written = text;
+      if (record) await this.ctx.storage.put(RECORD_KEY, record);
+      else await this.ctx.storage.delete(RECORD_KEY);
+    }
+    const deadline = this.room.nextDeadline();
+    if (deadline !== this.alarmAt) {
+      this.alarmAt = deadline;
+      if (deadline === null) await this.ctx.storage.deleteAlarm();
+      else await this.ctx.storage.setAlarm(deadline);
+    }
   }
 }

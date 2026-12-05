@@ -49,7 +49,14 @@ function parseJson(raw, maxBytes) {
 
 // ---- Relay frames (relay -> client) ---------------------------------------------------------
 
-const RELAY_FRAME_TYPES = new Set(['registered', 'welcome', 'peer-joined', 'peer-left', 'signal', 'host-left', 'error']);
+const RELAY_FRAME_TYPES = new Set(['registered', 'resumed', 'welcome', 'peer-joined', 'peer-left', 'signal', 'host-away', 'host-left', 'error']);
+
+// Milestone 7B host recovery (opt-in rooms only): the relay's opaque resume capability (32 random
+// bytes, base64url) and its authoritative grace period.
+export const RESUME_TOKEN_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+const MAX_GRACE_MS = 60 * 60 * 1000;
+const isGraceMs = (v) => Number.isInteger(v) && v > 0 && v <= MAX_GRACE_MS;
+const isResumeToken = (v) => typeof v === 'string' && RESUME_TOKEN_PATTERN.test(v);
 
 export function parseRelayFrame(raw) {
   const parsed = parseJson(raw, 64 * 1024);
@@ -62,6 +69,13 @@ export function parseRelayFrame(raw) {
   if (msg.type === 'signal' && (typeof msg.from !== 'string' || !isPlainObject(msg.data))) {
     return { ok: false, error: 'malformed signal frame' };
   }
+  // A legacy `registered` has neither recovery field; a recovery one has both.
+  if (msg.type === 'registered' && (msg.resumeToken !== undefined || msg.graceMs !== undefined) && !(isResumeToken(msg.resumeToken) && isGraceMs(msg.graceMs))) {
+    return { ok: false, error: 'malformed registered frame' };
+  }
+  if (msg.type === 'resumed' && !(isResumeToken(msg.resumeToken) && isGraceMs(msg.graceMs))) return { ok: false, error: 'malformed resumed frame' };
+  if (msg.type === 'host-away' && !isGraceMs(msg.graceMs)) return { ok: false, error: 'malformed host-away frame' };
+  if (msg.type === 'welcome' && msg.hostAway !== undefined && typeof msg.hostAway !== 'boolean') return { ok: false, error: 'malformed welcome frame' };
   return { ok: true, message: msg };
 }
 

@@ -183,6 +183,68 @@ test.describe('Live Share session host page (5A.2)', () => {
     await p2.context.close();
   });
 
+  // Milestone 7B adds opt-in host recovery to the relay, but the production host must not opt in
+  // until 7C: its room is a legacy room, so closing the page still ends it for everyone at once.
+  test('7B boundary: the production host registers a legacy room (no recovery); closing it ends the room at once, with no host-away', async ({ browser }) => {
+    // Records this page's relay socket: the URL, frames sent and frames received (types and fields).
+    const recordRelay = () => {
+      window.__relay = { urls: [], sent: [], received: [] };
+      const Real = window.WebSocket;
+      window.WebSocket = class extends Real {
+        constructor(url, ...rest) {
+          super(url, ...rest);
+          if (!String(url).includes('/rooms/')) return;
+          window.__relay.urls.push(String(url));
+          this.addEventListener('message', (e) => {
+            try {
+              window.__relay.received.push(JSON.parse(e.data));
+            } catch {}
+          });
+          const send = this.send.bind(this);
+          this.send = (data) => {
+            window.__relay.sent.push(String(data));
+            return send(data);
+          };
+        }
+      };
+    };
+    const context = await browser.newContext();
+    await context.addInitScript(recordRelay);
+    const host = await openHostPage(context);
+    const joinUrl = await startRoom(host.page);
+    const hostRelay = await host.page.evaluate(() => window.__relay);
+    expect(hostRelay.urls).toHaveLength(1);
+    expect(hostRelay.urls[0]).toMatch(/\/rooms\/[A-Za-z0-9_-]{22,64}\?role=host$/); // no &recover=1
+    expect(hostRelay.received.find((m) => m.type === 'registered')).toEqual({ type: 'registered', version: 0 }); // no token
+
+    const playerContext = await browser.newContext();
+    await playerContext.addInitScript(recordRelay);
+    const player = await playerContext.newPage();
+    const playerErrors = watchErrors(player);
+    await player.goto(joinUrl);
+    await expect(player.getByTestId('player-status')).toHaveText('Connected to host', { timeout: 20000 });
+    await joinSeat(player, joinUrl);
+    const welcome = (await player.evaluate(() => window.__relay.received)).find((m) => m.type === 'welcome');
+    expect(Object.keys(welcome).sort()).toEqual(['peerId', 'type', 'version']); // the legacy welcome: no hostAway
+
+    await host.page.close();
+    await expect(player.getByTestId('player-status')).toHaveText('The host ended the session.', { timeout: 10000 });
+    const types = (await player.evaluate(() => window.__relay.received)).map((m) => m.type);
+    expect(types).not.toContain('host-away');
+
+    // End Session on a new host page: the relay is told `end` (7B), then the socket closes.
+    const host2 = await openHostPage(context);
+    await startRoom(host2.page);
+    await endSession(host2.page);
+    await expect.poll(() => host2.page.evaluate(() => window.__relay.sent.at(-1))).toBe('{"type":"end"}');
+
+    expect(host.errors).toEqual([]);
+    expect(host2.errors).toEqual([]);
+    expect(playerErrors).toEqual([]);
+    await context.close();
+    await playerContext.close();
+  });
+
   test('without Web Locks the page fails closed: it cannot host', async ({ browser }) => {
     const context = await browser.newContext();
     await context.addInitScript(() => {
