@@ -303,14 +303,25 @@ describe('HostSession (7B)', () => {
   });
 });
 
-describe('7B boundary: the production Live Share pages do not opt into recovery', () => {
+// 7C.2 moved the boundary: the DM's Live Share page (live-share-host.js) now opts into recovery rooms
+// and resumes its own session after a reload; the development test page still never does.
+describe('7C.2 boundary: only the Live Share page opts into recovery', () => {
   const sources = {
     host: readFileSync(new URL('../../js/live-share-host.js', import.meta.url), 'utf8'),
     dev: readFileSync(new URL('../../js/live-share-dev.js', import.meta.url), 'utf8'),
   };
 
-  it.each(Object.keys(sources))('%s: every HostSession is created without recovery, and nothing resumes', (name) => {
-    const src = sources[name];
+  it('host: every HostSession opts into recovery, and the resume goes through the recovery record', () => {
+    const calls = sources.host.match(/new HostSession\(\{[^}]*\}\)/g) || [];
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) expect(call).toMatch(/recovery: true/);
+    expect(sources.host).toMatch(/hostSession\.resume\(\{ roomId, resumeToken \}\)/);
+    // The token reaches storage only through the recovery controller (sessionStorage), never localStorage.
+    expect(sources.host).not.toMatch(/localStorage\s*[.[]/);
+  });
+
+  it('dev: the test host page is created without recovery, and nothing resumes', () => {
+    const src = sources.dev;
     const calls = src.match(/new HostSession\(\{[^}]*\}\)/g) || [];
     expect(calls.length).toBeGreaterThan(0);
     for (const call of calls) expect(call).not.toMatch(/recover/);

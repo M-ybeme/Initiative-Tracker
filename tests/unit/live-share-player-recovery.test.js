@@ -415,3 +415,114 @@ describe('player recovery (7A.2)', () => {
     expect(r.stats()).toMatchObject({ mode: 'recovering', recoveryRecordPresent: true, storageErrors: 0 });
   });
 });
+
+// Milestone 7C.2: the DM's page went away and the relay keeps the room for its grace (host-away).
+describe('player recovery: host away (7C.2)', () => {
+  const joinedPlayer = () => {
+    const h = setup({ record: { seatId: 's3', credential: CRED } });
+    return h;
+  };
+
+  it('4408 host-expired is definitive (expired), never transient', () => {
+    expect(SIGNALING_CLOSES['host-expired']).toBe('expired');
+    expect(classifySignalingClose('host-expired')).toBe('expired');
+  });
+
+  it('host-away while joined: no retry loop, no attempt, the record kept; the relay connection waits', () => {
+    const { r, opened, events, stored, c } = joinedPlayer();
+    expect(r.hostAway()).toBe(true);
+    expect(r.mode).toBe('host-away');
+    expect(events).toEqual([['host-away', { seat: true }]]);
+    // A lost data channel meanwhile starts nothing either.
+    expect(r.connectionLost()).toBe(true);
+    c.advance(300000);
+    expect(opened).toEqual([]);
+    expect(stored()).toMatchObject({ seatId: 's3', credential: CRED });
+    expect(r.stats()).toMatchObject({ mode: 'host-away', hostAway: 1, reconnectAttempts: 0, recoveryRecordPresent: true });
+  });
+
+  it('host-away cancels a running reconnect cycle: its attempt is dead, nothing retries', () => {
+    const { r, opened, rejoins, c } = joinedPlayer();
+    r.connectionLost();
+    c.advance(1000);
+    expect(opened).toEqual([1]);
+    r.hostAway();
+    expect(r.isCurrent(1)).toBe(false);
+    expect(r.admissionState(1)).toBe(false);
+    expect(r.attemptFailed(1)).toBe('ignore');
+    c.advance(300000);
+    expect(opened).toEqual([1]);
+    expect(rejoins).toEqual([]);
+  });
+
+  it('the host returns: one attempt at once (even hidden) on the kept connection, then the usual rejoin and rotation', () => {
+    const { r, opened, rejoins, events, stored, c } = setup({ record: { seatId: 's3', credential: CRED }, hidden: true });
+    r.hostAway();
+    expect(r.hostReturned()).toBe(true);
+    expect(opened).toEqual([1]);
+    expect(events.at(-1)).toEqual(['reconnecting', { reload: true }]);
+    expect(r.admissionState(1)).toBe(true);
+    expect(rejoins).toEqual([{ token: 1, seatId: 's3', credential: CRED }]);
+    expect(r.joinResult(1, accepted('s3', CRED2))).toBe('accepted');
+    expect(stored()).toMatchObject({ seatId: 's3', credential: CRED2 });
+    expect(r.mode).toBe('idle');
+    expect(r.stats()).toMatchObject({ hostReturned: 1, reconnectSucceeded: 1 });
+    c.advance(300000);
+    expect(opened).toEqual([1]);
+  });
+
+  it('a player without a seat (still joining) waits too; the host returning leaves it to join normally', () => {
+    const { r, opened, events } = setup();
+    expect(r.hostAway()).toBe(true);
+    expect(events).toEqual([['host-away', { seat: false }]]);
+    expect(r.hostReturned()).toBe(false);
+    expect(r.mode).toBe('idle');
+    expect(opened).toEqual([]);
+  });
+
+  it('the kept connection closes with 4408: record cleared, terminal, "expired"; nothing retries', () => {
+    const { r, opened, events, stored, c } = joinedPlayer();
+    r.hostAway();
+    expect(r.signalingClosed('host-expired')).toBe('expired');
+    expect(events.at(-1)).toEqual(['expired']);
+    expect(stored()).toBe(null);
+    expect(r.mode).toBe('terminal');
+    c.advance(300000);
+    expect(opened).toEqual([]);
+    expect(r.hostAway()).toBe(false);
+  });
+
+  it('the kept connection is lost for a network reason: the ordinary reconnect cycle takes over', () => {
+    const { r, opened, events, c } = joinedPlayer();
+    r.hostAway();
+    expect(r.signalingClosed(null)).toBe('retry');
+    expect(events.at(-1)).toEqual(['reconnecting', { reload: false }]);
+    c.advance(1000);
+    expect(opened).toEqual([1]);
+    // The new connection finds the host still away: waiting again, no loop.
+    r.hostAway();
+    c.advance(300000);
+    expect(opened).toEqual([1]);
+    const none = setup();
+    none.r.hostAway();
+    expect(none.r.signalingClosed(null)).toBe('none');
+  });
+
+  it('an attempt closed by 4408 (a reconnect that met the expiry) is definitive too', () => {
+    const { r, opened, events, stored, c } = joinedPlayer();
+    r.connectionLost();
+    c.advance(1000);
+    expect(r.attemptFailed(opened[0], { code: 'host-expired' })).toBe('expired');
+    expect(events.at(-1)).toEqual(['expired']);
+    expect(stored()).toBe(null);
+  });
+
+  it('signalingClosed is ignored unless the host is away; Leave while away is terminal', () => {
+    const { r, stored } = joinedPlayer();
+    expect(r.signalingClosed('host-expired')).toBe('ignore');
+    r.hostAway();
+    r.terminal();
+    expect(stored()).toBe(null);
+    expect(r.hostReturned()).toBe(false);
+  });
+});

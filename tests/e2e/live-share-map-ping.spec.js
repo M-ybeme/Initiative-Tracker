@@ -499,7 +499,7 @@ test.describe('Live Share map pings (Milestone 6)', () => {
     // The session page goes away (closed, not ended): the player's marker goes with the connection.
     await session.close({ runBeforeUnload: false });
     await expect.poll(() => pingCount(A.page), { timeout: 2000 }).toBe(0);
-    await expect(A.page.getByTestId('player')).toHaveAttribute('data-state', /host-disconnected|session-ended/, { timeout: 10000 });
+    await expect(A.page.getByTestId('player')).toHaveAttribute('data-state', /host-disconnected|session-ended|host-reconnecting/, { timeout: 10000 }); // 7C.2: waits for the DM's page
     expect(hostErrors).toEqual([]);
     expect(A.errors).toEqual([]);
     await A.context.close();

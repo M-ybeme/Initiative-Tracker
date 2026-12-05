@@ -636,7 +636,7 @@ When the DM selects **End Session**:
 - the session host discards the publications and assets it held,
 - the DM's local Battle Map remains unchanged, and open surface pages keep working locally.
 
-**What ends a session (from Milestone 5):** only the session host: End Session, closing or reloading its tab, or a crash.
+**What ends a session (from Milestone 5):** only the session host: End Session, closing or reloading its tab, or a crash. *(Milestone 7C.2: closing, reloading or leaving the tab is now a recoverable absence: the same tab can take the session back within the relay's grace, about a minute, after which it expires. End Session is the only immediate end. ADR §6.13.)*
 - Closing or reloading a surface page (Battle Map, Initiative Tracker) does not end the room.
   - Its last publication stays with the host, and players keep seeing it.
   - Nothing new from it arrives until it reopens.
@@ -1828,7 +1828,17 @@ Progress (Milestone 7 is in progress, not complete):
   - Restored claims come back claimed-disconnected and are reclaimed with the player's credential, which rotates as usual.
   - Password checks run asynchronously at the session-player edge, on a per-peer queue that keeps each peer's messages in order. The decision stays synchronous and uses the current lock, seat and password: a check made against a password that changed meanwhile is redone, and a peer gone meanwhile is never admitted.
   - No host storage, refresh orchestration, relay change or protocol change. ADR §6.12.
-- **7C.1 is complete.** 7C is not: 7C.2 stores the record in the host tab's `sessionStorage` and recovers the session after a host page refresh (relay resume, §6.11). Milestone 7 is not complete.
+- **7C.1 is complete.**
+- **7C.2 (2026-12-05): host refresh recovery.** The DM's Live Share page survives a reload of its own tab.
+  - The production host now registers 7B recovery rooms (`HostSession({ recovery: true })`).
+  - Its recovery record (room id, the relay's current resume token, grace, `savedAt` and the 7C.1 verifier-only admission state) lives in the tab's `sessionStorage` (`dmtoolbox.liveShare.hostRecovery.v1`), rewritten whole after every seat, claim, credential, lock or password change, after each resume and on a 15 s heartbeat. Strictly parsed; anything invalid is removed and never used.
+  - Reload, close or navigation without End is a recoverable absence: no `session-ended`, no relay `end`. The relay holds the room for its grace. The reloaded page restores the admission model before the resume socket opens, resumes the SAME room (same join link), saves the rotated token at once and tells open surfaces the session runs, so an open Battle Map offers its saved map again (no Save needed; drafts and hidden tokens stay private). A Battle Map closed before the reload must be reopened ("Nothing is being shared…").
+  - Players: "The DM's Live Share page is reconnecting…" while the host is away, on their kept relay socket (no retry loop). The resumed host's fresh offer is taken on that socket and they reclaim their seats by themselves (7A). If the page doesn't come back, the relay's expiry (4408) ends it: "The DM's Live Share page didn't come back, so the session ended."
+  - Explicit End removes the record and the marker before any network teardown, and is never recoverable. A record that is expired, corrupt, refused (4403) or unreadable never starts a room by itself: "Could not recover the previous Live Share session." with Start Session.
+  - A non-secret `localStorage` marker (`{v, until}` only) makes a second Live Share tab step aside while the owner reloads. A second tab can't take over the owner's session (no access to its `sessionStorage`); an owner that crashes without returning leaves the room to expire.
+  - If `sessionStorage` can't be written, the session runs and the page says refresh recovery is unavailable; a reload then ends it as before.
+  - Several reloads in a row work (token and credentials rotate each time). No publication, asset, revision, peer id, raw credential or password is stored. No relay or protocol change, no session epoch. ADR §6.13.
+- **7C.2 is complete, and with it 7C (host refresh).** Every listed Milestone 7 item now has an implementation: player reconnect (7A), relay grace and resume (7B), host refresh (7C), resync (7A.3, surface republication), stale credentials (7A.1/7C.1), clean teardown (explicit End). Milestone 7 is not marked complete until a final hardening pass (real devices and networks against the exit criterion) is done.
 
 ## Milestone 8 — Production Networking Hardening
 

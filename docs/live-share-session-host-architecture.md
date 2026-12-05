@@ -132,7 +132,7 @@ A probe (2026-10-02, Playwright, Chromium 143 and Firefox 144):
 
 ### 5.1 What the session host is
 
-- **A normal, visible Toolbox page:** `live-share.html` (served as `/live-share`; decided and built in 5A.2, with its module `js/live-share-host.js`). The DM starts Live Share there and keeps the tab open while the session runs. Its header says plainly that this page keeps Live Share running, and that closing it ends the session for everyone.
+- **A normal, visible Toolbox page:** `live-share.html` (served as `/live-share`; decided and built in 5A.2, with its module `js/live-share-host.js`). The DM starts Live Share there and keeps the tab open while the session runs. Its header says plainly that this page keeps Live Share running, and that closing it ends the session for everyone. *(7C.2: a reload is recovered; closing it keeps the session for the relay's grace, then it expires. §6.13.)*
 - **How it's opened:**
   - from a "Live Share" entry in a surface: Battle Map, later the Initiative Tracker;
   - or directly.
@@ -1210,7 +1210,77 @@ Every restored claim is `{ peerId: null, verifier, connected: false }`, so claim
 
 Ten mutations, each caught and restored byte for byte, are listed in the 7C.1 report.
 
-**Still for 7C.2:** storing the record in the host tab's `sessionStorage`, opting the host into relay recovery (§6.11) and resuming, and the refresh UX. 7C is not complete.
+**Done in 7C.2** (§6.13): storing the record in the host tab's `sessionStorage`, opting the host into relay recovery (§6.11) and resuming, and the refresh UX.
+
+### 6.13 Host refresh recovery (Milestone 7C.2, 2026-12-05)
+
+7C.2 makes the DM's Live Share page (`live-share.html`, `js/live-share-host.js`) survive a reload of its own tab. **The production host now registers 7B recovery rooms** (`new HostSession({ relayUrl, linkOptions, recovery: true })`; the legacy path stays for `recovery: false`, which the development page still uses). Explicit **End** is the only terminal intent: closing, reloading or navigating away from the page is a recoverable absence that the relay holds for its grace (60 s), then expires.
+
+**The record** (`host-recovery-store.js`). One `sessionStorage` key, `dmtoolbox.liveShare.hostRecovery.v1`, rewritten whole every time:
+
+```
+{ v: 1, roomId, resumeToken, graceMs, savedAt,
+  admissionState: <7C.1 exportRecoveryState(): verifiers only> }
+```
+
+- `sessionStorage` only: tab-scoped, survives a reload, dies with the tab. Never `localStorage` or IndexedDB: the resume token is a capability over the room. A second Live Share tab can't read it, on purpose.
+- Never in it: a raw seat credential, the plaintext password, peer ids, links, sockets, publications, assets, revisions, surface roles, pings, limiter state or diagnostics.
+- Read strictly (`parseHostRecoveryRecord`): exact keys, version 1, a valid room id, a 43-character base64url token, `graceMs` an integer in 1–600 000, `savedAt` a non-negative safe integer, the admission state accepted by 7C.1's `parseRecoveryState`, at most 32 KB. Anything else is removed and reported `corrupt`; nothing of it is used. A write is validated the same way, so a record carrying a raw credential or a password can't be written.
+- Storage can throw: no call throws. A failed read is `unavailable` (nothing guessed, nothing started); a failed write or removal returns false.
+
+**Keeping it current** (`host-recovery.js` `persist`, called from one place, `persistRecovery()`): after every session-players `onChange` (seat added, renamed, enabled or disabled; join; reclaim with its rotated credential; leave; kick; reset; lock; password set, changed or removed), right after a successful resume (the rotated token, at once), every `HEARTBEAT_MS` (15 s, refreshing `savedAt`) and once more at `pagehide`. Identical writes are skipped. The first record is written before the new session is shown Live.
+
+**A failed write** leaves the live session running and makes it unrecoverable, honestly: the old record is removed (it would restore a dead token or stale verifiers), the page shows "Refresh recovery unavailable: this browser didn't let Live Share save the session, so reloading or closing this tab ends it for everyone.", and `pagehide` then Ends the session as before 7C.2. A later successful write restores recovery. Writes are not retried in a loop.
+
+**pagehide.** A live session whose record is current: a final forced save, then the coordination marker (below); no `session-ended`, no relay `end`, nothing cleared. The sockets and peer connections simply die and the relay enters grace (7B). A session that can't be recovered, or one already ending, is Ended as before. Whether it was a reload or a navigation can't be known reliably, so it isn't guessed. The `beforeunload` question stays while a session is live or recovering: a reload is recoverable but disruptive, and a close that isn't reopened ends the session after the grace.
+
+**Explicit End** (`recovery.end(teardown)`): the record and the marker are removed **first**, `recovery-finished` is announced, then the existing teardown runs (`session-ended` to every link, relay `end`, links closed). A crash halfway can't come back as a recovery. After End, nothing writes a record or a marker again (a `pagehide` racing the End finds the ending flag). Start clears any older record first: a new session never reuses a room id, token or admission state.
+
+**Startup.** Once this tab owns Live Share (Web Lock), `inspect()`:
+- no record: idle, as before;
+- a record past `savedAt + graceMs + LOCAL_EXPIRY_SLACK_MS` (20 s, more than a heartbeat): removed, "Could not recover the previous Live Share session.", no resume attempt;
+- a corrupt record: removed, the same failure state, no resume attempt, no room;
+- unreadable storage: idle, nothing started;
+- otherwise: **recovery**. Anything younger is tried; the relay decides.
+
+Nothing at startup ever creates a room by itself.
+
+**Resume orchestration** (`recovery.resume`):
+1. "Recovering Live Share session…" with the join link already known (same room).
+2. The admission model is restored (`createAdmissionModel({ recoveryState })`) and the session players are built around it **before** the resume socket opens. So every `peer-joined` the relay replays meets the restored model, never an empty one; no delay is involved.
+3. `HostSession.resume({ roomId, resumeToken })`.
+4. On `resumed`: the rotated token is saved at once (the old one is dead), the marker is cleared, `recovery-finished` is announced, the state is Live, and `host-hello { sessionActive: true }` goes to surfaces.
+
+Failures:
+- **Definitive** (`resume-refused` 4403, `host-expired`, `host-left`, `no-host`, `host-exists`, `bad-request`): the record and the marker are removed, the half-open session is closed, "Could not recover the previous Live Share session." with Start Session, and never a replacement room.
+- **Network failures** (no relay answer) are retried with 250 ms → 5 s steps, at most 7 tries, and only while `savedAt + graceMs + slack` hasn't passed.
+
+**After the resume.** Claimed seats are Disconnected (reserved), available ones Available, disabled ones Disabled; names, lock, password verifier and `nextSeat` are as they were. Counts are admitted players only. As each player reclaims (7A), its credential rotates and the record follows. So a second and a third reload work, each rotating the relay token (A→B→C) and each player's credential, in the same room.
+
+**Players** (`live-share-dev.js`, `player-recovery.js`):
+- **Host away.** On `host-away`, or `welcome.hostAway` for a page that connects during the grace (a player reload, or a new player), the page shows "The DM's Live Share page is reconnecting…" (`host-reconnecting`). It drops the dead peer link, clears pings, keeps the last map dimmed, keeps its seat record and **keeps its relay socket**. No 7A retry loop runs (`hostAway()` cancels any).
+- **Host back.** The resumed host's first signal on that same socket starts one recovery attempt (`hostReturned()`, at once even in a hidden tab). It adopts the socket with a fresh peer link, takes the held signals (at most 64), and then the ordinary 7A rejoin follows: admission state, one `rejoin-request`, rotated credential, the 7A.3 resets. No new message: the fresh offer is the signal. A player without a seat gets the normal join form, and nothing of the map before it joins.
+- **Expiry.** 4408 `host-expired` is definitive: the seat record is cleared, "The DM's Live Share page didn't come back, so the session ended." (`session-expired`), no retry.
+- If the kept socket itself is lost for a network reason, the ordinary reconnect cycle takes over.
+- `transportsOpened` in the diagnostics counts relay sockets: a recovery the player waited through opens none.
+
+**Web Lock handoff** (`host-recovery-marker.js`). The lock is FIFO, so a second Live Share tab queued behind the owner would get it during the owner's reload. On `pagehide` of a live recoverable session, the owner writes `localStorage` `dmtoolbox.liveShare.recovering` = `{"v":1,"until":<ms>}` (now + grace), and nothing else: no room id, token or verifier. A tab that gets the lock with no record of its own while a fresh marker exists gives the lock back at once and shows "Live Share is recovering in another tab. This tab waits and starts nothing." It tries again when the marker runs out or when a `recovery-finished` arrives on the BroadcastChannel `dmtoolbox.liveShare.hostRecovery` (`{ type: 'recovery-finished' }` only). The reloaded owner has its own `sessionStorage` record, so it doesn't step aside. Malformed or expired markers are removed; a marker can't ask for more than 10 minutes.
+
+**Surfaces.** Publications, assets and surface roles are not persisted. After the resume the page has a fresh publication store; `host-hello { sessionActive: true }` makes every open Battle Map re-hello, take its role back and offer its **saved** publication again (drafts stay private; hidden tokens stay out). Players accept the restarted revisions because their re-admission reset the floor (7A.3). A player that stayed on its page keeps its verified images; a reloaded player requests them again. `surfaceRepublishCount` counts commits since the recovery. **A Battle Map closed before the reload is not restored:** the room and the players recover, Sharing says "Nothing is being shared. Open the Battle Map to share your saved map again.", and opening the Battle Map republishes its saved map. Pings are never replayed.
+
+**Diagnostics** (`diag.recovery`, counts and fixed codes only): `recoveryRecordPresent`, `recoverySaveFailures`, `recoveryUnavailable`, `hostResumeAttempts`, `hostResumeSuccess`, `hostResumeFailure`, `lastResumeFailure`, `recovered`, `surfaceRepublishCount`, storage and marker counters. Never the room id, the token or the admission state.
+
+**Known limitations:**
+- A second Live Share tab can't take over the owner's session: it has no access to the owner's `sessionStorage` token, on purpose. If the owner crashes (no `pagehide`, so no marker), the lock frees, a waiting tab becomes the owner with nothing to resume, the old room expires at the relay, and the DM starts a new session.
+- Closing the Live Share tab (or navigating away) without End now keeps the room for about a minute, then players see it expire.
+- No publications or assets survive a host reload: the open surfaces rebuild them.
+- No session epoch: the room id is the session identity, the rotating resume token authenticates its continuation, and the record is scoped to that room.
+
+**Tests:**
+- `live-share-host-recovery.test.js`: the store (schema, every corruption, storage faults, secret absence, detached data, local expiry, token rotation), the marker (fresh, expired, malformed, storage faults, no secrets) and controller cases A–I (no record; resume, not register; rotated token saved; players before the socket; 4403 definitive; End clears first; failed write degrades; pagehide; after End);
+- new host-away/expiry cases in `live-share-player-recovery.test.js`;
+- `live-share-host-recovery.spec.js` on real peers: the central reload with three players and the Battle Map; two more reloads with token and credential rotation, mixed seats, `nextSeat`, kick/reset/disable and a stale credential; password and lock; a closed Battle Map; a player reload and a new player during the grace; a second Live Share tab, and a stale marker; End after a recovery; `sessionStorage` that throws; corrupt records; expiry on a shortened-grace relay;
+- `live-share-session-host.spec.js` and the 7B boundary test (`live-share-signaling-recovery.test.js`) now expect the recovery-capable host.
 
 ## 7. Assets when the Battle Map isn't the WebRTC owner
 
@@ -1415,8 +1485,8 @@ Refreshing the session host is the only refresh that threatens the room; a surfa
 
 | State | Where it comes from after a host reload |
 |---|---|
-| Room id and a host-resume secret | Host tab `sessionStorage`. The relay needs a **host grace period and resume** (generic, no game state); today a host leaving ends the room at once |
-| Seats, lock, password verifier, issued credential verifiers, active surface instance per type | Host tab `sessionStorage` (ephemeral and tab-scoped; never `localStorage`). **7C.1:** the admission part exists as `exportRecoveryState()` / `createAdmissionModel({ recoveryState })` (§6.12); 7C.2 stores it |
+| Room id and a host-resume secret | Host tab `sessionStorage`. The relay's **host grace period and resume** (7B, §6.11); **7C.2** keeps the token in the host recovery record (§6.13) |
+| Seats, lock, password verifier, issued credential verifiers, active surface instance per type | Host tab `sessionStorage` (ephemeral and tab-scoped; never `localStorage`). **7C.1:** the admission part exists as `exportRecoveryState()` / `createAdmissionModel({ recoveryState })` (§6.12); **7C.2** stores it (§6.13). Active surface instances are not stored: surfaces re-hello and reclaim their roles |
 | Player connections | Rebuilt: players reconnect through the relay and present their seat credentials (the §18 player flow) |
 | Current publications and assets | Rebuilt from open surfaces: the host broadcasts `host-hello`, surfaces offer again, and only missing assets move |
 | A publication whose surface is closed during the refresh | **Not recoverable in V1:** that surface shows "not available" until it reopens. Persisting publications in IndexedDB is an open decision, not in Milestone 5 or 7 by default |

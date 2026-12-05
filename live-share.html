@@ -17,7 +17,9 @@
     .ls-status-label { font-size: 1.1rem; font-weight: 600; }
     #ls-session-card[data-state="live"] .ls-status-label { color: var(--bs-success); }
     #ls-session-card[data-state="failed"] .ls-status-label,
-    #ls-session-card[data-state="lost"] .ls-status-label { color: var(--bs-danger); }
+    #ls-session-card[data-state="lost"] .ls-status-label,
+    #ls-session-card[data-state="recovery-failed"] .ls-status-label { color: var(--bs-danger); }
+    #ls-session-card[data-state="recovering"] .ls-status-label { color: var(--bs-warning); }
     .ls-seat { min-width: 0; }
     .ls-seat-name { overflow-wrap: anywhere; font-weight: 600; }
     .ls-seat[data-state="claimed"] .ls-seat-state { color: var(--bs-success); }
@@ -47,6 +49,7 @@
           <h2 class="h5" id="ls-session-title">Session</h2>
           <p class="mb-1" role="status" aria-live="polite"><span class="ls-status-label" id="ls-host-status" data-testid="host-status" data-state="idle">Not running</span></p>
           <p class="text-body-secondary mb-3" id="ls-host-detail" data-testid="host-detail"></p>
+          <p class="small text-warning mb-3 d-none" id="ls-recovery-note" role="status" data-testid="recovery-note"></p>
           <div class="d-flex flex-wrap gap-2 mb-2">
             <button id="ls-start" type="button" class="btn btn-primary" data-testid="start-room" disabled>Start Session</button>
             <button id="ls-end" type="button" class="btn btn-outline-danger d-none" data-testid="end-session" disabled>End Session</button>

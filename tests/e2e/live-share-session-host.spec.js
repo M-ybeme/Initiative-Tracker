@@ -71,7 +71,7 @@ test.describe('Live Share session host page (5A.2)', () => {
     const { page: host, errors: hostErrors } = await openHostPage(hostContext);
     await expect(host).toHaveTitle("The DM's Toolbox: Live Share session");
     await expect(host.getByText('Show your Battle Map to your players in their own browsers.')).toBeVisible();
-    await expect(host.getByTestId('host-detail')).toContainText('Keep this tab open while you play: closing or reloading it ends the session for everyone.');
+    await expect(host.getByTestId('host-detail')).toContainText("Keep this tab open while you play. If you reload it by mistake, the session comes back by itself; if you close it, players wait about a minute and then the session ends."); // 7C.2
     expect(await host.evaluate(() => window.name)).toBe('dmtoolbox-live-share');
     await expect(host.getByTestId('end-session')).toBeDisabled();
 
@@ -137,6 +137,9 @@ test.describe('Live Share session host page (5A.2)', () => {
     await otherProfile.close();
 
     // Closing the owner frees the lock: the waiting tab takes over (and still starts nothing itself).
+    // The session is ended first: closing a RUNNING session leaves it to recover (7C.2), and a waiting
+    // tab steps aside for it meanwhile (tested in live-share-host-recovery.spec.js).
+    await endSession(first.page);
     await first.page.close();
     await expect(second.page.getByTestId('owner-status')).toHaveAttribute('data-state', 'owner', { timeout: 10000 });
     await expect(second.page.getByTestId('owner-status')).toHaveText(/The other Live Share tab closed, so this tab runs Live Share now/);
@@ -148,13 +151,17 @@ test.describe('Live Share session host page (5A.2)', () => {
     await context.close();
   });
 
-  test('closing or reloading the host page ends the room for the player (Milestone 5: no recovery)', async ({ browser }) => {
+  // Milestone 7C.2 replaces "reloading ends the room": the page takes its own session back, and the
+  // player waits on its kept relay connection and gets its seat back on it.
+  test('7C.2: reloading the host page recovers the session; the player waits and gets its seat back', async ({ browser }) => {
     const context = await browser.newContext();
     const host = await openHostPage(context);
-    const p1 = await joinPlayer(browser, await startRoom(host.page));
+    const joinUrl = await startRoom(host.page);
+    const p1 = await joinPlayer(browser, joinUrl);
+    await expect(p1.player.getByTestId('join-status')).toHaveText(/^Joined as /);
+    const seatLine = await p1.player.getByTestId('join-status').textContent();
 
-    // Reload: the browser asks first (5C: the session is live), and leaving ends the room; the reloaded
-    // page owns the lock again and can start a new room.
+    // Reload: the browser still asks first (the session is live), but leaving no longer ends it.
     const asked = new Promise((resolve) =>
       host.page.once('dialog', async (d) => {
         resolve(d.type());
@@ -163,29 +170,34 @@ test.describe('Live Share session host page (5A.2)', () => {
     );
     await host.page.reload();
     expect(await asked).toBe('beforeunload');
-    await expect(p1.player.getByTestId('player-status')).toHaveText('The host ended the session.', { timeout: 10000 });
-    await expect(host.page.getByTestId('host-status')).toHaveText('Not running');
-    await expect(host.page.getByTestId('owner-status')).toHaveAttribute('data-state', 'owner');
+    await expect(host.page.getByTestId('host-status')).toHaveAttribute('data-state', 'live', { timeout: 20000 });
+    expect(await host.page.getByTestId('join-link').textContent()).toBe(joinUrl); // the same room
+    const hostDiag = await diagnostics(host.page);
+    expect(hostDiag.recovery.hostResumeSuccess).toBe(1);
 
-    // Close: the same for a player of the new room.
-    const p2 = await joinPlayer(browser, await startRoom(host.page));
+    // The player: told the host was away, then given its seat back on the SAME relay connection.
+    await expect(p1.player.getByTestId('player')).toHaveAttribute('data-state', 'connected', { timeout: 20000 });
+    await expect(p1.player.getByTestId('join-status')).toHaveText(seatLine);
+    const d = await diagnostics(p1.player);
+    expect(d.recovery.hostAway).toBeGreaterThanOrEqual(1);
+    expect(d.recovery.hostReturned).toBe(1);
+    expect(d.transportsOpened).toBe(1);
+
+    // Closing the page is not an End either: the player is told the DM's page is reconnecting.
     await host.page.close();
-    await expect(p2.player.getByTestId('player-status')).toHaveText('The host ended the session.', { timeout: 10000 });
-    // Told by the host's session-ended (5B.2), or by the relay's "host left" if the page closed first.
-    const told = await diagnostics(p2.player);
-    expect(told.sessionEnded === 'ended' || (told.signalingError && told.signalingError.code === 'host-left')).toBe(true);
+    await expect(p1.player.getByTestId('player')).toHaveAttribute('data-state', 'host-reconnecting', { timeout: 10000 });
+    await expect(p1.player.getByTestId('player-status')).toHaveText("The DM's Live Share page is reconnecting…");
 
     expect(host.errors).toEqual([]);
     expect(p1.errors).toEqual([]);
-    expect(p2.errors).toEqual([]);
     await context.close();
     await p1.context.close();
-    await p2.context.close();
   });
 
-  // Milestone 7B adds opt-in host recovery to the relay, but the production host must not opt in
-  // until 7C: its room is a legacy room, so closing the page still ends it for everyone at once.
-  test('7B boundary: the production host registers a legacy room (no recovery); closing it ends the room at once, with no host-away', async ({ browser }) => {
+  // Milestone 7C.2: the production host opts into a recovery room (7B). Its resume token stays in the
+  // page (sessionStorage) and never appears in the URL; closing the page leaves the room to the
+  // relay's grace (host-away), and End ends it at once with the relay's `end`.
+  test('7C.2 boundary: the production host registers a recovery room; closing it is host-away, End sends `end`', async ({ browser }) => {
     // Records this page's relay socket: the URL, frames sent and frames received (types and fields).
     const recordRelay = () => {
       window.__relay = { urls: [], sent: [], received: [] };
@@ -214,8 +226,13 @@ test.describe('Live Share session host page (5A.2)', () => {
     const joinUrl = await startRoom(host.page);
     const hostRelay = await host.page.evaluate(() => window.__relay);
     expect(hostRelay.urls).toHaveLength(1);
-    expect(hostRelay.urls[0]).toMatch(/\/rooms\/[A-Za-z0-9_-]{22,64}\?role=host$/); // no &recover=1
-    expect(hostRelay.received.find((m) => m.type === 'registered')).toEqual({ type: 'registered', version: 0 }); // no token
+    expect(hostRelay.urls[0]).toMatch(/\/rooms\/[A-Za-z0-9_-]{22,64}\?role=host&recover=1$/); // no token in the URL
+    const registered = hostRelay.received.find((m) => m.type === 'registered');
+    expect(Object.keys(registered).sort()).toEqual(['graceMs', 'resumeToken', 'type', 'version']);
+    // The record is in this tab's sessionStorage only; localStorage holds no token.
+    const storage = await host.page.evaluate(() => ({ session: sessionStorage.getItem('dmtoolbox.liveShare.hostRecovery.v1'), local: JSON.stringify(localStorage) }));
+    expect(JSON.parse(storage.session).resumeToken).toBe(registered.resumeToken);
+    expect(storage.local).not.toContain(registered.resumeToken);
 
     const playerContext = await browser.newContext();
     await playerContext.addInitScript(recordRelay);
@@ -224,24 +241,28 @@ test.describe('Live Share session host page (5A.2)', () => {
     await player.goto(joinUrl);
     await expect(player.getByTestId('player-status')).toHaveText('Connected to host', { timeout: 20000 });
     await joinSeat(player, joinUrl);
-    const welcome = (await player.evaluate(() => window.__relay.received)).find((m) => m.type === 'welcome');
-    expect(Object.keys(welcome).sort()).toEqual(['peerId', 'type', 'version']); // the legacy welcome: no hostAway
 
     await host.page.close();
-    await expect(player.getByTestId('player-status')).toHaveText('The host ended the session.', { timeout: 10000 });
+    await expect(player.getByTestId('player')).toHaveAttribute('data-state', 'host-reconnecting', { timeout: 10000 });
     const types = (await player.evaluate(() => window.__relay.received)).map((m) => m.type);
-    expect(types).not.toContain('host-away');
+    expect(types).toContain('host-away');
+    expect(types).not.toContain('host-left');
 
-    // End Session on a new host page: the relay is told `end` (7B), then the socket closes.
-    const host2 = await openHostPage(context);
+    // End Session on a new host page (its own browser context: the closed page's marker would make a
+    // tab of the same profile wait for it): storage first, then the relay is told `end`.
+    const context2 = await browser.newContext();
+    await context2.addInitScript(recordRelay);
+    const host2 = await openHostPage(context2);
     await startRoom(host2.page);
     await endSession(host2.page);
     await expect.poll(() => host2.page.evaluate(() => window.__relay.sent.at(-1))).toBe('{"type":"end"}');
+    expect(await host2.page.evaluate(() => sessionStorage.getItem('dmtoolbox.liveShare.hostRecovery.v1'))).toBeNull();
 
     expect(host.errors).toEqual([]);
     expect(host2.errors).toEqual([]);
     expect(playerErrors).toEqual([]);
     await context.close();
+    await context2.close();
     await playerContext.close();
   });
 

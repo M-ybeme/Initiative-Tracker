@@ -550,7 +550,9 @@ test.describe('Live Share player reconnect (7A.2)', () => {
     await expect(players.Dara.player.getByTestId('player-status')).toHaveText('The host ended the session.');
     expect(await records(players.Dara.player)).toEqual([]);
     await players.Dara.player.reload();
-    await expect(state(players.Dara.player)).toHaveAttribute('data-state', 'unable-to-connect', { timeout: 20000 });
+    // 7C.2: the ended recovery room is tombstoned by the relay, which answers host-left (4410).
+    await expect(state(players.Dara.player)).toHaveAttribute('data-state', 'session-ended', { timeout: 20000 });
+    await expect(players.Dara.player.getByTestId('player-status')).toHaveText('The host ended the session.');
     expect(await seen(players.Dara.player, '__states')).not.toContain('reconnecting');
     expect(await sent(players.Dara.player, 'rejoin-request')).toBe(0);
 
@@ -627,21 +629,30 @@ test.describe('Live Share player reconnect (7A.2)', () => {
     await p.context.close();
   });
 
-  test('the host page closes: the player stops at once (no retry loop), its record is cleared, a reload says the session is not running', async ({ browser }) => {
+  // 7C.2: closing the DM's page (not End) leaves the room to the relay's grace. The player waits on
+  // its relay connection: no retry loop, no rejoin, the record kept for the host's return; a reload
+  // finds the host still away and waits the same way. (Expiry: live-share-host-recovery.spec.js.)
+  test('the host page closes: the player waits for it (no retry loop), keeps its record, and a reload waits the same way', async ({ browser }) => {
     test.setTimeout(90000);
     const { hostContext, session, hostErrors, joinUrl } = await dmWithMap(browser);
     await addSeat(session, 'Aria');
     const p = await joined(browser, joinUrl, 'Aria');
     await session.close({ runBeforeUnload: false });
-    await expect(state(p.player)).toHaveAttribute('data-state', 'session-ended', { timeout: 15000 });
-    expect(await records(p.player)).toEqual([]);
+    await expect(state(p.player)).toHaveAttribute('data-state', 'host-reconnecting', { timeout: 15000 });
+    await expect(p.player.getByTestId('player-status')).toHaveText("The DM's Live Share page is reconnecting…");
+    expect(await records(p.player)).toHaveLength(1);
     await p.player.waitForTimeout(3000);
     expect(await sent(p.player, 'rejoin-request')).toBe(0);
-    expect((await diagnostics(p.player)).recovery.reconnectAttempts).toBeLessThanOrEqual(1);
+    const d = await diagnostics(p.player);
+    expect(d.recovery.mode).toBe('host-away');
+    expect(d.recovery.reconnectAttempts).toBeLessThanOrEqual(1);
+    expect(d.transportsOpened).toBeLessThanOrEqual(2);
 
     await p.player.reload();
-    await expect(state(p.player)).toHaveAttribute('data-state', 'unable-to-connect', { timeout: 20000 });
-    expect(await seen(p.player, '__states')).not.toContain('reconnecting');
+    await expect(state(p.player)).toHaveAttribute('data-state', 'host-reconnecting', { timeout: 20000 });
+    await p.player.waitForTimeout(2000);
+    expect((await diagnostics(p.player)).transportsOpened).toBe(1); // one relay connection, kept
+    expect(await sent(p.player, 'rejoin-request')).toBe(0);
 
     expect(hostErrors).toEqual([]);
     expect(p.errors).toEqual([]);

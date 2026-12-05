@@ -29,9 +29,17 @@
  *     rebuilt, so a rename being typed, a focused button or an open confirmation survive the frequent
  *     updates. Destructive actions (kick, reset or disable a claimed seat, End Session) ask first.
  *   - Leaving the page: while a session is live, closing, reloading or navigating away asks the
- *     browser's standard "leave this page?" question (beforeunload), since that would end the session.
- *   - No recovery: closing or reloading this page ends the room (Milestone 7 adds host-refresh
- *     recovery).
+ *     browser's standard "leave this page?" question (beforeunload): players are disconnected until the
+ *     page comes back, and the session ends if it doesn't within the relay's grace (about a minute).
+ *   - Host refresh recovery (Milestone 7C.2; ADR §6.13): every session is a 7B recovery room. This tab
+ *     keeps a recovery record in its own sessionStorage (host-recovery-store.js: the room, the relay's
+ *     resume token, the 7C.1 admission state with verifiers only), rewritten after every change. Going
+ *     away (reload, close, navigation) is not an End: no session-ended, no relay `end`; the relay keeps
+ *     the room for its grace and players wait ("reconnecting"). A reload finds the record, resumes the
+ *     same room, restores seats, lock and password, and players take their seats back by themselves.
+ *     Publications are not kept: open Battle Map tabs offer theirs again. End Session stays terminal:
+ *     the record is removed before anything else. A coordination marker in localStorage
+ *     (host-recovery-marker.js, timing only) makes a second Live Share tab step aside during a reload.
  *
  * Development query parameters (carried into the join link):
  *   ?relay=ws://host:port  ?forceRelay=1  ?iceTimeoutMs=20000
@@ -40,8 +48,11 @@ import { resolveRelayUrl } from './modules/live-share/config.js';
 import { buildJoinUrl } from './modules/live-share/room-id.js';
 import { HostSession } from './modules/live-share/host-session.js';
 import { createSessionPlayers, CLOSE_GRACE_MS } from './modules/live-share/session-players.js';
-import { MAX_SEATS, MAX_SEAT_NAME, MAX_PASSWORD_LENGTH } from './modules/live-share/admission.js';
+import { MAX_SEATS, MAX_SEAT_NAME, MAX_PASSWORD_LENGTH, createAdmissionModel } from './modules/live-share/admission.js';
 import { claimSessionHost, SESSION_HOST_WINDOW } from './modules/live-share/session-host-lock.js';
+import { createHostRecoveryStore, HEARTBEAT_MS } from './modules/live-share/host-recovery-store.js';
+import { createRecoveryMarker, RECOVERY_CHANNEL } from './modules/live-share/host-recovery-marker.js';
+import { createHostRecovery } from './modules/live-share/host-recovery.js';
 import { createPublicationStore } from './modules/live-share/publication-store.js';
 import { createSessionHostBoundary } from './modules/live-share/session-host-boundary.js';
 import { battleMapSurface, BATTLE_MAP_SURFACE } from './modules/live-share/battlemap-publication.js';
@@ -58,7 +69,7 @@ const BATTLE_MAP_WINDOW = 'dmtoolbox-battlemap';
 
 // States, counts and revisions only: no room id or link, no password, no seat names, no IP
 // addresses, no content.
-const diag = { owner: 'claiming', hostState: 'idle', leaveWarning: false, signaling: 'idle', signalingError: null, turn: null, peers: {}, connections: [], players: null, snapshots: null, assets: null, boundary: null, lastTeardown: null };
+const diag = { owner: 'claiming', hostState: 'idle', leaveWarning: false, signaling: 'idle', signalingError: null, turn: null, peers: {}, connections: [], players: null, snapshots: null, assets: null, boundary: null, lastTeardown: null, recovery: null };
 const peers = new Map(); // peerId -> connection status text (every player on the relay; diagnostics only)
 // The committed publications players are served from (only the Battle Map has a player validator).
 const store = createPublicationStore({ surfaces: [battleMapSurface] });
@@ -80,6 +91,7 @@ function renderDiagnostics() {
   diag.players = players ? rest : null;
   diag.boundary = boundary ? boundary.diagnostics() : null;
   diag.connections = [...peers.values()];
+  diag.recovery = { ...recovery.stats(), recovered, surfaceRepublishCount };
   $('ls-diag').textContent = JSON.stringify(diag, null, 2);
   renderSharing();
 }
@@ -89,7 +101,7 @@ function renderDiagnostics() {
 // short label is the status; the detail says what it means for the DM. Technical detail goes only
 // to the troubleshooting section.
 let hostState = 'idle';
-const KEEP_OPEN = 'Keep this tab open while you play: closing or reloading it ends the session for everyone.';
+const KEEP_OPEN = "Keep this tab open while you play. If you reload it by mistake, the session comes back by itself; if you close it, players wait about a minute and then the session ends.";
 const HOST_STATES = {
   idle: ['Not running', `Start a session when you're ready, then add a seat for each player and send them the join link. ${KEEP_OPEN}`],
   starting: ['Starting…', 'Opening your room…'],
@@ -97,7 +109,15 @@ const HOST_STATES = {
   ended: ['Session ended', 'Players were disconnected, and the seats, password and join link were discarded. Your Battle Map is unchanged. You can start a new session.'],
   failed: ['Could not start Live Share', ''],
   lost: ['Connection problem', 'Live Share lost its connection to the Live Share server, so the session stopped and players were disconnected. Your Battle Map is unchanged. Start a new session to continue.'],
+  // Milestone 7C.2: taking the session back after this page was reloaded.
+  recovering: ['Recovering Live Share session…', 'Players are waiting while this page takes the session back. This takes a few seconds.'],
+  'recovery-failed': ['Could not recover the previous Live Share session.', 'Players were disconnected. Your Battle Map is unchanged. Start a new session to continue.'],
 };
+const RECOVERY_FAILED = {
+  expired: "Could not recover the previous Live Share session: it ended because this page didn't come back in time. Players were disconnected. Your Battle Map is unchanged. Start a new session to continue.",
+};
+// Shown under the status while a live session could not be saved for refresh recovery.
+const RECOVERY_UNAVAILABLE = "Refresh recovery unavailable: this browser didn't let Live Share save the session, so reloading or closing this tab ends it for everyone.";
 const START_FAILED = {
   unreachable: "Couldn't reach the Live Share server. Check your internet connection and try again.",
   timeout: "Couldn't reach the Live Share server. Check your internet connection and try again.",
@@ -128,7 +148,7 @@ function warnBeforeLeaving(e) {
   e.returnValue = ''; // older browsers need it set
 }
 function updateLeaveWarning() {
-  const armed = ownership === 'owner' && hostState === 'live' && !ending;
+  const armed = ownership === 'owner' && (hostState === 'live' || hostState === 'recovering') && !ending;
   if (armed === leaveWarning) return;
   leaveWarning = armed;
   diag.leaveWarning = armed;
@@ -142,8 +162,9 @@ function renderControls() {
   const live = isLive();
   $('ls-host-ui').classList.toggle('d-none', !owner);
   const start = $('ls-start');
-  start.disabled = !owner || hostState === 'starting' || hostState === 'live';
-  start.classList.toggle('d-none', hostState === 'live');
+  const busy = hostState === 'starting' || hostState === 'live' || hostState === 'recovering';
+  start.disabled = !owner || busy;
+  start.classList.toggle('d-none', hostState === 'live' || hostState === 'recovering');
   start.textContent = hostState === 'starting' ? 'Starting…' : hostState === 'idle' ? 'Start Session' : 'Start New Session';
   $('ls-end').classList.toggle('d-none', !live);
   $('ls-end').disabled = !live;
@@ -157,6 +178,7 @@ function renderControls() {
   }
   $('ls-players-card').classList.toggle('d-none', !live);
   $('ls-access-card').classList.toggle('d-none', !live);
+  renderRecoveryNote();
   renderSeats();
   renderAccess();
   renderCounts();
@@ -632,6 +654,11 @@ function renderSharing() {
   } else if (active) {
     state = 'nothing-saved';
     text = 'The Battle Map has no saved map yet. Save your map there to share it.';
+  } else if (recovered) {
+    // 7C.2: publications are not kept across a reload of this page. An open Battle Map offers its
+    // saved map again by itself; a closed one has to be reopened.
+    state = 'none';
+    text = 'Nothing is being shared. Open the Battle Map to share your saved map again.';
   } else {
     state = 'none';
     text = 'No Battle Map shared yet. Open the Battle Map and save your map to share it.';
@@ -650,6 +677,7 @@ function startBoundary() {
     // background also ends any transfer of the one it replaced.
     onCommitted: (surface) => {
       if (surface === BATTLE_MAP_SURFACE && players) players.committed();
+      if (recovered) surfaceRepublishCount += 1;
     },
     onChange: renderDiagnostics,
   });
@@ -715,6 +743,9 @@ function showOwnership(state, takeover = false) {
     box.classList.add('alert-warning');
     box.textContent =
       'Live Share is already open in another tab of this browser. Switch to that tab to run your session (only one tab can). This tab takes over by itself if you close the other one.';
+  } else if (state === 'recovering-elsewhere') {
+    box.classList.add('alert-warning');
+    box.textContent = 'Live Share is recovering in another tab. This tab waits and starts nothing.';
   } else if (state === 'unsupported') {
     box.classList.add('alert-danger');
     box.textContent = "This browser can't host Live Share: it doesn't support Web Locks, which keep one Live Share tab in charge. Use a current Chrome, Edge, Firefox or Safari.";
@@ -725,19 +756,88 @@ function showOwnership(state, takeover = false) {
   renderDiagnostics();
 }
 
+// Ownership (5A.2) with refresh recovery (7C.2). The lock is the right to run Live Share. A tab that
+// gets it first looks at its OWN recovery record: if it has one, it takes that session back. If it has
+// none while another Live Share page is coming back (a fresh marker: that page was reloaded while this
+// tab waited in the lock's queue), it gives the lock back at once and waits until that recovery is
+// over, so the reloaded page gets its session back instead of losing it to this tab.
+let stepAsideTimer = null;
+function claimOwnership() {
+  clearTimeout(stepAsideTimer);
+  stepAsideTimer = null;
+  const handle = claimSessionHost({
+    onOwned: ({ takeover }) => {
+      const found = recovery.inspect();
+      if (found.kind === 'resume') return becomeOwner(takeover, found.record);
+      const wait = found.kind === 'none' ? marker.remaining() : 0;
+      if (wait > 0) {
+        handle.release();
+        return stepAside(wait);
+      }
+      becomeOwner(takeover, null, found.kind === 'failed' ? found.reason : null);
+    },
+    onBusy: () => showOwnership('busy'),
+    onUnsupported: () => showOwnership('unsupported'),
+  });
+}
+function stepAside(wait) {
+  showOwnership('recovering-elsewhere');
+  // Try again once the recovery is announced over or the marker runs out, whichever comes first.
+  stepAsideTimer = setTimeout(claimOwnership, wait + 50);
+}
+function becomeOwner(takeover, record, failure = null) {
+  showOwnership('owner', takeover && !record);
+  if (record) return startRecovery(record);
+  if (failure) setHostState('recovery-failed', RECOVERY_FAILED[failure] || HOST_STATES['recovery-failed'][1]);
+}
+// Other Live Share tabs announce the end of a recovery here (never a secret: the type only).
+const recoveryChannel = typeof globalThis.BroadcastChannel === 'function' ? new globalThis.BroadcastChannel(RECOVERY_CHANNEL) : null;
+if (recoveryChannel) {
+  recoveryChannel.onmessage = ({ data }) => {
+    if (data && data.type === 'recovery-finished' && ownership === 'recovering-elsewhere') claimOwnership();
+  };
+}
+
+// ---- Refresh recovery (7C.2) ------------------------------------------------------------------------
+const marker = createRecoveryMarker();
+const recovery = createHostRecovery({
+  store: createHostRecoveryStore(),
+  marker,
+  announce: (message) => {
+    try {
+      if (recoveryChannel) recoveryChannel.postMessage(message);
+    } catch {}
+  },
+});
+let recovered = false; // this session was taken back after a reload (sharing copy, diagnostics)
+let surfaceRepublishCount = 0; // publications committed since the recovery
+// Writes the running session's recovery record: after every change of seats, claims, credentials,
+// lock or password (the session players' onChange), after the relay rotates the resume token, and on
+// the heartbeat and pagehide (force). One authoritative snapshot, never patched field by field.
+function persistRecovery({ force = false } = {}) {
+  if (!session || !players || players.ended || ending || hostState !== 'live') return;
+  if (!session.resumeToken || !session.graceMs) {
+    // The relay gave no resume token (an older relay): this session can't survive a reload.
+    if (recovery.available) recovery.unavailable();
+  } else {
+    recovery.persist({ roomId: session.roomId, resumeToken: session.resumeToken, graceMs: session.graceMs, admissionState: players.exportRecoveryState() }, { force });
+  }
+  renderRecoveryNote();
+}
+function renderRecoveryNote() {
+  const show = isLive() && !recovery.available;
+  const note = $('ls-recovery-note');
+  note.classList.toggle('d-none', !show);
+  note.textContent = show ? RECOVERY_UNAVAILABLE : '';
+  note.dataset.available = String(!show);
+}
+setInterval(() => persistRecovery({ force: true }), HEARTBEAT_MS);
+
 // ---- Session ----------------------------------------------------------------------------------
-function start() {
-  finishEnding('restart'); // a session still waiting for its players to have session-ended goes now
-  if (ownership !== 'owner' || (session && session.active)) return;
-  if (!relayUrl) return failStart('no-relay', 'No Live Share relay is configured for this site.');
-  if (typeof RTCPeerConnection === 'undefined') return failStart('no-webrtc', 'This browser does not support WebRTC.');
-  diag.signalingError = null;
-  diag.peers = {};
-  peers.clear();
-  openLinks.clear();
-  // Admitted players are served the committed Battle Map publication and its assets from the store.
-  store.clear();
-  players = createSessionPlayers({
+// One session's players, around a fresh admission model or one restored from a recovery record.
+function createPlayers(admission = createAdmissionModel()) {
+  return createSessionPlayers({
+    admission,
     getSnapshot: () => store.snapshot(BATTLE_MAP_SURFACE),
     getAsset: (id) => store.getAsset(BATTLE_MAP_SURFACE, id),
     hasAsset: (id) => store.hasAsset(BATTLE_MAP_SURFACE, id),
@@ -746,41 +846,52 @@ function start() {
       renderSeats();
       renderAccess();
       renderCounts();
+      persistRecovery();
     },
   });
-  session = new HostSession({ relayUrl, linkOptions });
+}
+function resetConnections() {
+  diag.signalingError = null;
+  diag.peers = {};
+  peers.clear();
+  openLinks.clear();
+  // Admitted players are served the committed Battle Map publication and its assets from the store.
+  store.clear();
+}
+
+// The session's relay events, for a new room or a resumed one. `onReady` / `onFailedEarly`: the room
+// is (again) this page's, or it never was.
+function wireSession(hostSession, sessionPlayers, { onReady, onFailedEarly }) {
   let opened = false;
-  session.on('state', ({ state }) => {
+  hostSession.on('state', ({ state }) => {
     diag.signaling = state;
     reportSession();
     renderDiagnostics();
   });
-  session.on('ready', () => {
+  hostSession.on('ready', () => {
     opened = true;
-    setProblem('none');
-    setHostState('live');
-    reportSession(); // surfaces announce themselves again; the active ones offer their state
+    onReady();
   });
-  session.on('turn', ({ turn }) => {
+  hostSession.on('turn', ({ turn }) => {
     diag.turn = turn;
   });
-  session.on('peer-joined', ({ peerId }) => {
+  hostSession.on('peer-joined', ({ peerId }) => {
     // A peer reaching a session that is ending is not counted (its link is still wired below, so it is
     // refused and closed, and counted in linksRefused).
-    if (ending) return;
+    if (ending || session !== hostSession) return;
     peers.set(peerId, 'Preparing connection…');
     renderCounts();
   });
-  session.on('peer-link', ({ peerId, link }) => {
+  hostSession.on('peer-link', ({ peerId, link }) => {
     setPeer(peerId, 'Connecting…');
     link.on('diagnostics', ({ snapshot }) => {
       if (peers.has(peerId)) diag.peers[peerId] = snapshot;
     });
     // An open channel is not a player: it is registered unadmitted and sent only the admission
     // state; what it may send and be sent is the session players' (and the admission gate's) business.
-    const sessionPlayers = players;
+    // A resumed session's players are the restored ones, built before the resume began (7C.2).
     link.on('open', () => {
-      if (players !== sessionPlayers) return link.close(); // a link of an earlier session
+      if (players !== sessionPlayers || session !== hostSession) return link.close(); // a link of an earlier session
       if (sessionPlayers.attach(peerId, link)) {
         openLinks.add(link);
         setPeer(peerId, 'Connected');
@@ -795,27 +906,64 @@ function start() {
       if (!link.failure) setPeer(peerId, 'Disconnected');
     });
   });
-  session.on('peer-left', ({ peerId }) => {
-    if (players) players.detach(peerId);
+  hostSession.on('peer-left', ({ peerId }) => {
+    if (session !== hostSession) return;
+    sessionPlayers.detach(peerId);
     peers.delete(peerId);
     delete diag.peers[peerId];
     reportSession();
     renderCounts();
     renderDiagnostics();
   });
-  session.on('closed', ({ error }) => {
+  hostSession.on('closed', ({ error }) => {
     // A relay error while an ended session waits for its players changes nothing: it is already over.
-    if (!error || ending) return;
+    if (!error || ending || session !== hostSession) return;
     diag.signalingError = error;
     setProblem(`Signaling failure: ${error.message}`);
-    if (players) players.end();
+    if (!opened) return onFailedEarly(error);
+    // A live room lost: terminal here (the relay connection is gone); nothing is left to recover.
+    recovery.unavailable();
+    sessionPlayers.end();
     reportSession(); // the session is over: every publication is cleared
     peers.clear();
-    if (opened) setHostState('lost');
-    else setHostState('failed', START_FAILED[error.code] || START_FAILED_OTHER);
+    setHostState('lost');
     renderDiagnostics();
   });
-  const roomId = session.start();
+}
+
+function start() {
+  finishEnding('restart'); // a session still waiting for its players to have session-ended goes now
+  if (ownership !== 'owner' || (session && session.active) || hostState === 'recovering') return;
+  if (!relayUrl) return failStart('no-relay', 'No Live Share relay is configured for this site.');
+  if (typeof RTCPeerConnection === 'undefined') return failStart('no-webrtc', 'This browser does not support WebRTC.');
+  // A new session never reuses an earlier one's room, resume token or admission state.
+  recovery.newSession();
+  recovered = false;
+  surfaceRepublishCount = 0;
+  resetConnections();
+  const sessionPlayers = createPlayers();
+  players = sessionPlayers;
+  // Milestone 7C.2: every session is a 7B recovery room (the relay keeps it while this page reloads).
+  const hostSession = new HostSession({ relayUrl, linkOptions, recovery: true });
+  session = hostSession;
+  wireSession(hostSession, sessionPlayers, {
+    onReady: () => {
+      setProblem('none');
+      hostState = 'live'; // persistRecovery writes only for a live session
+      persistRecovery(); // the first record, before the session is shown live
+      setHostState('live');
+      reportSession(); // surfaces announce themselves again; the active ones offer their state
+    },
+    onFailedEarly: (error) => {
+      sessionPlayers.end();
+      reportSession();
+      peers.clear();
+      recovery.unavailable();
+      setHostState('failed', START_FAILED[error.code] || START_FAILED_OTHER);
+      renderDiagnostics();
+    },
+  });
+  const roomId = hostSession.start();
   joinUrl = buildJoinUrl(playerPageHref(), roomId);
   $('ls-link').textContent = joinUrl;
   setHostState('starting');
@@ -824,6 +972,52 @@ function start() {
 function failStart(code, problem) {
   setProblem(problem);
   setHostState('failed', START_FAILED[code] || START_FAILED_OTHER);
+}
+
+// Takes back the session in this tab's recovery record (7C.2). The players are restored from the
+// record first; only then does the relay resume open (host-recovery.js resume()). Same room, same join
+// link. On success the rotated resume token is saved at once (the old one is dead), and open surfaces
+// are told the session runs, so they offer their saved state again. On failure nothing is resurrected
+// and no new room is made.
+function startRecovery(record) {
+  resetConnections();
+  recovered = true;
+  surfaceRepublishCount = 0;
+  joinUrl = buildJoinUrl(playerPageHref(), record.roomId);
+  $('ls-link').textContent = joinUrl;
+  setHostState('recovering');
+  recovery.resume(record, {
+    createPlayers: (admissionState) => {
+      players = createPlayers(createAdmissionModel({ recoveryState: admissionState }));
+      return players;
+    },
+    openSession: ({ roomId, resumeToken, players: sessionPlayers, onReady, onFailed }) => {
+      const hostSession = new HostSession({ relayUrl, linkOptions, recovery: true });
+      session = hostSession;
+      wireSession(hostSession, sessionPlayers, { onReady: () => onReady(hostSession), onFailedEarly: onFailed });
+      hostSession.resume({ roomId, resumeToken });
+    },
+    onResumed: () => {
+      setProblem('none');
+      hostState = 'live';
+      persistRecovery({ force: true }); // the rotated token, at once
+      setHostState('live');
+      reportSession(); // host-hello { sessionActive: true }: surfaces offer their saved state again
+      renderDiagnostics();
+    },
+    onFailed: (reason, sessionPlayers) => {
+      if (session) session.end(); // whatever is half-open goes; the relay already refused or let go
+      session = null;
+      sessionPlayers.end();
+      players = null;
+      recovered = false;
+      reportSession();
+      peers.clear();
+      setHostState('recovery-failed', RECOVERY_FAILED[reason] || HOST_STATES['recovery-failed'][1]);
+      renderDiagnostics();
+    },
+  });
+  renderDiagnostics();
 }
 
 // End Session asks first (players are disconnected, the session's seats and link are discarded).
@@ -839,23 +1033,28 @@ function confirmEnd() {
   });
 }
 
-// Ending a session: every open link is sent session-ended ('ended') and the admission model forgets
+// Ending a session: terminal, never recoverable (7C.2: the recovery record and marker are removed
+// FIRST, before anything goes on the network, so a crash halfway through can't come back as a
+// recovery). Then every open link is sent session-ended ('ended') and the admission model forgets
 // every seat, credential and the password, at once; the page shows the session ended at once. The
-// connections are torn down (relay first, so players also hear "the host ended the session", then the
-// links) only once every player link has closed, which a player does on receiving session-ended, or
-// after CLOSE_GRACE_MS for one that doesn't. Closing them in the same call would drop a session-ended
-// still queued on the channel, and the relay's "host left" could reach a player first. A page that is
-// going away (pagehide) can't wait: { now: true } tears down at once, and players learn it from the relay.
+// connections are torn down (relay first, with the explicit `end`, so players hear "the host ended the
+// session" and the relay keeps no grace, then the links) only once every player link has closed, which
+// a player does on receiving session-ended, or after CLOSE_GRACE_MS for one that doesn't. Closing them
+// in the same call would drop a session-ended still queued on the channel, and the relay's "host left"
+// could reach a player first. A page that is going away (pagehide) can't wait: { now: true } tears
+// down at once, and players learn it from the relay.
 function end({ now = false } = {}) {
   if (!session || !session.active || ending) {
     if (now) finishEnding('immediate');
     return;
   }
-  // Ending first, so nothing reported while the players are told (players.end() reports a change)
-  // shows the session as still running.
-  ending = { session, timer: setTimeout(() => finishEnding('grace'), CLOSE_GRACE_MS) };
-  if (players) players.end();
-  if (now || openLinks.size === 0) finishEnding(now ? 'immediate' : 'players-closed');
+  recovery.end(() => {
+    // Ending first, so nothing reported while the players are told (players.end() reports a change)
+    // shows the session as still running.
+    ending = { session, timer: setTimeout(() => finishEnding('grace'), CLOSE_GRACE_MS) };
+    if (players) players.end();
+    if (now || openLinks.size === 0) finishEnding(now ? 'immediate' : 'players-closed');
+  });
   peers.clear();
   diag.peers = {};
   reportSession(); // the session is over: every publication is cleared
@@ -950,10 +1149,22 @@ $('ls-copy-diag').addEventListener('click', async () => {
     $('ls-copy-diag-status').textContent = 'Selected: press Ctrl+C (⌘C) to copy.';
   }
 });
-// Milestone 5: leaving or reloading this page ends the room (recovery is Milestone 7).
+// Going away (reload, close, navigation: browsers can't tell them apart) while a session runs is not
+// an End (7C.2): the record is brought up to date one last time (sessionStorage writes are
+// synchronous), the coordination marker is written, and nothing is sent: no session-ended, no relay
+// `end`. The relay sees the host's socket close without `end` and keeps the room for its grace. Only an
+// explicit End (already under way), or a session that couldn't be saved, still ends here and now.
 window.addEventListener('pagehide', () => {
-  end({ now: true });
-  if (boundary) boundary.close(); // surfaces learn Live Share stopped
+  if (hostState === 'recovering') {
+    // A reload while taking the session back: the record is untouched, the relay's grace still runs.
+    if (recovery.available && !recovery.ending) marker.write(session && session.graceMs ? session.graceMs : 60000);
+  } else if (isLive() && !ending) {
+    persistRecovery({ force: true });
+    if (!recovery.departing({ graceMs: session.graceMs || 0 })) end({ now: true });
+  } else {
+    end({ now: true });
+  }
+  if (boundary) boundary.close(); // surfaces learn Live Share stopped (a recovered page says hello again)
 });
 // Counters change with every send; a small refresh keeps the panel current.
 setInterval(renderDiagnostics, 1000);
@@ -972,9 +1183,5 @@ window.LiveShareSessionHost = Object.freeze({
     return snapshot ? structuredClone(snapshot) : null;
   },
 });
-claimSessionHost({
-  onOwned: ({ takeover }) => showOwnership('owner', takeover),
-  onBusy: () => showOwnership('busy'),
-  onUnsupported: () => showOwnership('unsupported'),
-});
+claimOwnership();
 renderDiagnostics();

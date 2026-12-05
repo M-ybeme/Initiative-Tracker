@@ -290,7 +290,9 @@ function initHost() {
 //                       connection was lost; the last map stays on screen, marked not live
 //   reconnect-failed    (7A.2) the retries ran out; Try again starts over (the seat record is kept)
 //   seat-not-restored   (7A.2) the host can't give the seat back; the join form, to join normally
+//   host-reconnecting   (7C.2) the DM's page went away and may come back; the relay connection waits
 //   session-ended       the host ended it, removed this player, or the player left
+//   session-expired     (7C.2) the DM's page didn't come back within the relay's grace
 //   host-disconnected   the connection to the host was lost (and there is no seat to reconnect to)
 //   unable-to-connect   the session could not be reached
 //
@@ -303,8 +305,12 @@ function initHost() {
 //   - Leave clears the record before telling the host. Every session-ended reason clears it. A record
 //     the host no longer honors is answered invalid-credential, which clears it: "Your previous seat
 //     can no longer be restored." and the normal join form.
-//   - Only while the DM's Live Share page stays open: closing or reloading it still ends the room (host
-//     recovery is 7B/7C).
+//   - 7C.2, the DM's page reloads: the relay keeps the room for its grace and says the host is away
+//     (host-away, or welcome.hostAway). The page shows "The DM's Live Share page is reconnecting…",
+//     stops any retry and KEEPS its relay connection (the old peer link is dropped). The resumed host's
+//     first offer on that connection is taken by a fresh peer link (with a seat record, as a recovery
+//     attempt that then rejoins; without one, as a normal connection). If the host doesn't come back,
+//     the relay closes it with 4408 host-expired: definitive, the record goes ("didn't come back").
 //   - 7A.3: each admission (a normal join or a reclaim) starts a new receive epoch: the snapshot
 //     revision floor and the asset cache's transfer state are reset (joinAccepted); verified assets,
 //     the map on screen and the player's view stay.
@@ -334,7 +340,9 @@ const STATES = Object.freeze([
   'reconnecting',
   'reconnect-failed',
   'seat-not-restored',
+  'host-reconnecting',
   'session-ended',
+  'session-expired',
   'host-disconnected',
   'unable-to-connect',
 ]);
@@ -369,6 +377,11 @@ const RECONNECTING_RELOAD = 'Reconnecting to your seat…';
 const RECONNECT_FAILED = "Couldn't reconnect. Check your connection and try again.";
 const SEAT_NOT_RESTORED = 'Your previous seat can no longer be restored.';
 const SESSION_GONE = 'This Live Share session is no longer running.';
+// Milestone 7C.2.
+const HOST_RECONNECTING = "The DM's Live Share page is reconnecting…";
+const HOST_EXPIRED = "The DM's Live Share page didn't come back, so the session ended.";
+// Signals from a returning host held until its new peer link exists (an offer and its candidates).
+const MAX_HELD_SIGNALS = 64;
 // Connection problems the player can act on, by signaling error code; anything else is generic.
 const SIGNALING_FAILED = {
   'no-host': "This Live Share session isn't running. The link may be old, or your DM hasn't started it yet.",
@@ -427,7 +440,8 @@ function initPlayer(roomId) {
   const recovery = createPlayerRecovery({
     roomId,
     store,
-    openAttempt: (token) => openTransport(token),
+    // While the host is away the kept relay connection is adopted, not replaced (7C.2).
+    openAttempt: (token) => (adoptable && adoptable.gen === gen ? adoptable.attach(token) : openTransport(token)),
     closeAttempt: () => closeTransport(),
     sendRejoin: (token, fields) => recovery.isCurrent(token) && sendV1('rejoin-request', fields),
     onEvent: (event, detail) => onRecoveryEvent(event, detail),
@@ -756,6 +770,14 @@ function initPlayer(roomId) {
       leave(detail.reason === 'host-left' ? SIGNALING_FAILED['host-left'] : SESSION_ENDED.ended);
     } else if (event === 'gone') {
       leave(SESSION_GONE);
+    } else if (event === 'host-away') {
+      setError('');
+      $('ls-join-fields').disabled = false;
+      $('ls-map-waiting').classList.add('d-none');
+      setStatus(HOST_RECONNECTING);
+      setState('host-reconnecting');
+    } else if (event === 'expired') {
+      leave(HOST_EXPIRED, 'session-expired');
     } else if (event === 'version-mismatch') {
       diag.versionMismatch = true;
       setDetail('The host sent a message in another Live Share protocol version.');
@@ -782,8 +804,15 @@ function initPlayer(roomId) {
 
   // ---- Connection ----
   // One transport at a time: a new one retires the old (its callbacks are dead from that moment).
+  // 7C.2: while the host is away, the kept relay connection ({ gen, attach(token) }) and the host's
+  // signals that arrived before a peer link was there to take them.
+  let adoptable = null;
+  let held = [];
+  diag.transportsOpened = 0;
   function closeTransport() {
     gen += 1;
+    adoptable = null;
+    held = [];
     admitted = false;
     const l = link;
     const s = signaling;
@@ -799,8 +828,6 @@ function initPlayer(roomId) {
     closeTransport();
     const myGen = gen;
     const live = () => myGen === gen && !ended;
-    // For a recovery attempt: ignore everything once it is no longer the current attempt.
-    const attempt = token !== 0;
     // TURN credentials first: once the relay says "welcome" the host's offer follows at once, so the
     // peer connection must be ready to take it.
     const iceServers = await prepareIceServers();
@@ -809,39 +836,46 @@ function initPlayer(roomId) {
     const sig = new SignalingClient({ relayUrl, roomId, role: 'peer' });
     signaling = sig;
     trackSignaling(sig);
+    diag.transportsOpened += 1;
+    // The recovery attempt this connection's peer link belongs to now (0: none). A kept connection
+    // (the host was away) gets a new one when its new peer link is attached.
+    let linkToken = token;
+    const isAttempt = () => linkToken !== 0 && recovery.isCurrent(linkToken);
 
-    sig.on('ready', () => {
-      if (!live()) return;
-      diag.roomFound = true;
+    // A peer link on this relay connection, for recovery attempt `t` (0: a normal connection).
+    const attachLink = (t) => {
+      linkToken = t;
+      const attempt = t !== 0;
       const l = new PeerLink({ role: 'player', sendSignal: (data) => sig.sendSignal(data), iceServers, ...linkOptions });
       link = l;
+      const mine = () => live() && link === l;
       l.on('diagnostics', ({ snapshot }) => {
-        if (!live()) return;
+        if (!mine()) return;
         diag.peers.host = snapshot;
         renderDiagnostics();
       });
       l.on('open', () => {
-        if (!live()) return;
+        if (!mine()) return;
         if (attempt) return; // a reconnect stays "reconnecting" until the host has given the seat back
         setStatus('Connected to host');
         setState('waiting-for-room');
         $('ls-join-note').textContent = 'Waiting for the room…';
       });
       l.on('message', ({ data }) => {
-        if (!live()) return;
-        onMessage(token, data);
+        if (!mine()) return;
+        onMessage(t, data);
       });
       l.on('failed', (failure) => {
-        if (!live()) return;
+        if (!mine()) return;
         setDetail(describeFailure(failure));
-        if (attempt && recovery.isCurrent(token)) return recovery.attemptFailed(token);
+        if (attempt && recovery.isCurrent(t)) return recovery.attemptFailed(t);
         if (admitted) return connectionLost();
         if (recovering()) return; // a connection replaced by a running recovery
         leave(describePlayerFailure(failure), 'unable-to-connect');
       });
       l.on('close', () => {
-        if (!live()) return;
-        if (attempt && recovery.isCurrent(token)) return recovery.attemptFailed(token);
+        if (!mine()) return;
+        if (attempt && recovery.isCurrent(t)) return recovery.attemptFailed(t);
         if (admitted) return connectionLost();
         if (recovering()) return;
         // Not joined: there is no seat to reconnect to. Say so, as before 7A.2.
@@ -852,17 +886,70 @@ function initPlayer(roomId) {
         }, 2000);
       });
       l.start();
+    };
+
+    // 7C.2: the relay says the DM's page is away. The peer link to it is dead: drop it (its late
+    // events are ignored), keep this relay connection and wait for the host's return.
+    const hostWentAway = () => {
+      const l = link;
+      link = null;
+      admitted = false;
+      if (l) l.close();
+      held = [];
+      clearPings();
+      markMapDisconnected();
+      adoptable = {
+        gen: myGen,
+        attach: (t) => {
+          if (!live()) return;
+          adoptable = null;
+          const signals = held;
+          held = [];
+          attachLink(t);
+          for (const data of signals) if (link) link.handleSignal(data);
+        },
+      };
+      recovery.hostAway();
+    };
+
+    sig.on('ready', ({ hostAway }) => {
+      if (!live()) return;
+      diag.roomFound = true;
+      if (hostAway) return hostWentAway(); // joined while the host is away: wait on this connection
+      attachLink(linkToken);
+    });
+    sig.on('host-away', () => {
+      if (live()) hostWentAway();
     });
     sig.on('signal', ({ from, data }) => {
-      if (live() && from === 'host' && link) link.handleSignal(data);
+      if (!live() || from !== 'host') return;
+      if (adoptable && adoptable.gen === myGen) {
+        // The host is back: its new offer. Held until a peer link is attached to take it.
+        if (held.length < MAX_HELD_SIGNALS) held.push(data);
+        if (held.length === 1 && !recovery.hostReturned() && adoptable) adoptable.attach(0);
+        return;
+      }
+      if (link) link.handleSignal(data);
     });
     sig.on('closed', ({ error }) => {
-      if (!error || !live()) return;
+      if (!live()) return;
+      if (adoptable && adoptable.gen === myGen) {
+        // The connection kept while the host was away is gone: expiry, or a network failure.
+        adoptable = null;
+        held = [];
+        if (error) setDetail(`Signaling failure: ${error.message}`);
+        const outcome = recovery.signalingClosed(error ? error.code : null);
+        if (outcome === 'none') leave(CONNECTION_LOST, 'host-disconnected');
+        return;
+      }
+      if (!error) return;
       if (error.code === 'no-host') diag.roomFound = false;
       setDetail(`Signaling failure: ${error.message}`);
-      if (attempt && recovery.isCurrent(token)) return recovery.attemptFailed(token, { code: error.code });
+      if (isAttempt()) return recovery.attemptFailed(linkToken, { code: error.code });
       // The host ended the session (the relay says so): definitive, whatever else is going on.
       if (error.code === 'host-left') return endSession(SIGNALING_FAILED['host-left']);
+      // The DM's page didn't come back in time (7C.2): definitive too.
+      if (error.code === 'host-expired') return endSession(HOST_EXPIRED, 'session-expired');
       if (admitted) return connectionLost();
       if (recovering()) return;
       // Lost after connecting: the host is gone; never connected: the session couldn't be reached.

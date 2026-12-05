@@ -17,11 +17,19 @@
  * 'invalid-credential', which clears the record, so a stale credential never loops.
  *
  * Mode: 'idle' (no recovery running: not joined, joined and healthy, or after a definitive end),
- * 'recovering' (a reconnect cycle is running), 'terminal' (the player left or was removed, or the
- * session ended: nothing in this page will reconnect again, even if clearing storage failed).
+ * 'recovering' (a reconnect cycle is running), 'host-away' (7C.2: the relay says the DM's page is
+ * away and may come back; nothing retries, the relay connection is kept and waits), 'terminal' (the
+ * player left or was removed, or the session ended: nothing in this page will reconnect again, even if
+ * clearing storage failed).
  *
- * Relay today (before 7B): a room exists only while its host is connected. 'no-host' (4404) therefore
- * means the session is gone and is definitive; 7B (host grace, opt-in) will refine it.
+ * Host away (Milestone 7C.2, recovery rooms of 7B). The relay keeps a recovery room for its grace when
+ * the DM's page goes away, and tells its peers (`host-away`, or `welcome.hostAway` to a peer arriving
+ * meanwhile). Then hostAway(): no retry loop, no deadline; the page keeps its relay socket. The resumed
+ * host's fresh offer arrives on that same socket: hostReturned() starts one recovery attempt that
+ * ADOPTS it (the page's openAttempt is told so) instead of opening a new one; the rejoin then goes as
+ * usual. If the host doesn't come back the relay closes with 4408 'host-expired': definitive, the
+ * record is cleared ('expired'). A room without a host (4404 'no-host') is still definitive: a
+ * recovery room in grace keeps its peers and accepts new ones, so 'no-host' means no session.
  */
 import { createReconnectScheduler } from './reconnect-scheduler.js';
 
@@ -59,6 +67,7 @@ export const REJOIN_REFUSALS = Object.freeze({
  */
 export const SIGNALING_CLOSES = Object.freeze({
   'host-left': 'ended',
+  'host-expired': 'expired', // 7C.2: the DM's page didn't come back within the relay's grace
   'no-host': 'gone', // today's relay: no host, no room (7B refines this for opt-in recovery rooms)
   'room-full': 'transient',
   'rate-limited': 'transient',
@@ -86,7 +95,7 @@ export const classifySignalingClose = code =>
  * @param {(token: number, fields: {seatId: string, credential: string}) => boolean} options.sendRejoin
  * @param {(event: string, detail?: object) => void} options.onEvent
  *        'reconnecting' {reload}, 'recovered' {seat}, 'failed', 'seat-not-restored', 'ended' {reason},
- *        'gone' {code}, 'version-mismatch'
+ *        'gone' {code}, 'version-mismatch', 'host-away' {seat}, 'expired'
  */
 export function createPlayerRecovery({
   roomId,
@@ -111,6 +120,8 @@ export function createPlayerRecovery({
     reconnectFailed: 0,
     automaticRejoinSent: 0,
     saveFailed: 0,
+    hostAway: 0, // times the relay said the DM's page was away (7C.2)
+    hostReturned: 0, // times a resumed host's offer was taken on the kept relay connection
   };
 
   const clearDeadline = () => {
@@ -157,6 +168,15 @@ export function createPlayerRecovery({
     mode = next;
   }
 
+  // A relay close that settles it: 'expired', 'ended' (the host left) or 'gone'.
+  function definitive(kind, code) {
+    stop('terminal');
+    if (kind === 'expired') onEvent('expired');
+    else if (kind === 'ended') onEvent('ended', { reason: 'host-left' });
+    else onEvent('gone', { code });
+    return kind;
+  }
+
   function begin({ reload }) {
     record = store.load(roomId);
     if (!record) return false;
@@ -186,8 +206,65 @@ export function createPlayerRecovery({
      * record; returns whether it did (if not, the page shows the connection as lost, as before).
      */
     connectionLost() {
-      if (mode !== 'idle') return mode === 'recovering';
+      if (mode !== 'idle') return mode === 'recovering' || mode === 'host-away';
       return begin({ reload: false });
+    },
+
+    /**
+     * 7C.2: the relay says the host is away (and may come back). Any retry or attempt stops; the page
+     * keeps its relay connection and waits. Works with or without a seat (a player still joining waits
+     * too). Returns false once terminal.
+     */
+    hostAway() {
+      if (mode === 'terminal') return false;
+      clearDeadline();
+      scheduler.cancel();
+      rejoinSent = 0;
+      if (!record) record = store.load(roomId);
+      mode = 'host-away';
+      stats.hostAway += 1;
+      onEvent('host-away', { seat: !!record });
+      return true;
+    },
+
+    /**
+     * 7C.2: the resumed host's offer arrived on the kept relay connection. With a seat record, one
+     * recovery attempt starts at once and the page's openAttempt(token) must adopt that connection
+     * (it is told by the caller); returns true. Without one, returns false: the page joins normally.
+     */
+    hostReturned() {
+      if (mode !== 'host-away') return false;
+      if (!record) {
+        mode = 'idle';
+        return false;
+      }
+      stats.hostReturned += 1;
+      mode = 'recovering';
+      onEvent('reconnecting', { reload: true });
+      // At once, even in a hidden tab: the host's offer is already waiting on the kept connection.
+      scheduler.restart();
+      return true;
+    },
+
+    /**
+     * 7C.2: the relay connection kept while the host was away closed (`code`: its signaling error code,
+     * null for a network failure). 'expired' (4408: the host didn't come back), 'ended' or 'gone' are
+     * definitive (record cleared, terminal, the event told). Otherwise, with a seat record, the ordinary
+     * reconnect cycle starts ('retry': a new connection finds the host away again, or back); without
+     * one, 'none' (the page shows the connection as lost). 'ignore' unless the host is away.
+     */
+    signalingClosed(code = null) {
+      if (mode !== 'host-away') return 'ignore';
+      const kind = code ? classifySignalingClose(code) : 'transient';
+      if (kind !== 'transient') return definitive(kind, code);
+      if (!record) {
+        mode = 'idle';
+        return 'none';
+      }
+      mode = 'recovering';
+      onEvent('reconnecting', { reload: false });
+      scheduler.start();
+      return 'retry';
     },
 
     /** An attempt's connection got the host's admission-state: the one rejoin-request, once. */
@@ -243,12 +320,7 @@ export function createPlayerRecovery({
         fail(token);
         return 'retry';
       }
-      stop('terminal');
-      onEvent(
-        kind === 'ended' ? 'ended' : 'gone',
-        kind === 'ended' ? { reason: 'host-left' } : { code }
-      );
-      return kind;
+      return definitive(kind, code);
     },
 
     /**
@@ -316,7 +388,7 @@ export function createPlayerRecovery({
       return {
         mode,
         ...stats,
-        recoveryRecordPresent: mode === 'recovering' ? !!record : null,
+        recoveryRecordPresent: mode === 'recovering' || mode === 'host-away' ? !!record : null,
         scheduler: scheduler.stats(),
         storageErrors: store.stats().storageErrors,
       };

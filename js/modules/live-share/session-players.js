@@ -471,6 +471,8 @@ export function createSessionPlayers({
     /** The DM's seat list (admission.js seats(): no credentials, no password). */
     seats: () => admission.seats(),
     admissionState: () => admission.admissionState(),
+    /** 7C.2: the admission model's recovery record (verifiers only; admission.js), null once ended. */
+    exportRecoveryState: () => (ended ? null : admission.exportRecoveryState()),
     /**
      * Open links: admitted players (the player count surfaces see), players waiting to join, and links
      * being closed (removed, told why, not yet closed), which are neither.
