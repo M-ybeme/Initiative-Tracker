@@ -88,6 +88,14 @@ const states = (player) => player.evaluate(() => window.__states);
 const seatOption = (player, label) => player.getByTestId('join-seat').locator('option').filter({ hasText: new RegExp(`^${label}$`) });
 const selectedSeat = (player) => player.getByTestId('join-seat').evaluate((s) => (s.selectedIndex > 0 ? s.options[s.selectedIndex].textContent : null));
 const playerLog = (player) => player.evaluate(() => window.__lsLog);
+// Milestone 7A.2: the seat records in this tab's sessionStorage (the page keeps at most one).
+const seatRecords = (player) =>
+  player.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('dmtoolbox.liveShare.seat.v1:')).map((k) => JSON.parse(sessionStorage.getItem(k))));
+async function seatRecord(player) {
+  const records = await seatRecords(player);
+  expect(records).toHaveLength(1);
+  return records[0];
+}
 const seatState = (session, seatId) => session.locator(`[data-testid="seat"][data-seat-id="${seatId}"]`).getAttribute('data-state');
 // Nothing of the map is in the page: no section shown, nothing drawn, no image.
 async function expectNoMapShown(player) {
@@ -267,28 +275,33 @@ test.describe('Live Share player join flow (5B.3)', () => {
     for (const x of [winner, loser]) await x.context.close();
   });
 
-  test('a reloaded player is not leaving: its seat stays reserved, it is told to ask the DM, and a reset frees it', async ({ browser }) => {
+  // Milestone 7A.2: a reload is not a leave. The seat stays reserved on the host, and the reloaded page
+  // takes it back by itself from the record in this tab's sessionStorage, never showing the join form.
+  test('a reloaded player is not leaving: it takes its seat back by itself, with a new credential, never showing the join form', async ({ browser }) => {
     const { hostContext, session, hostErrors, joinUrl } = await dmWithMap(browser);
     const seatA = await addSeat(session, 'Aria');
     const p = await joinForm(browser, joinUrl);
     expect(await chooseSeat(p.player, 'Aria')).toBe('Joined as Aria');
     await expect(p.player.getByTestId('map-section')).toBeVisible({ timeout: 15000 });
+    const before = await seatRecord(p.player);
+    expect(before.seatId).toBe(seatA);
 
     await p.player.reload(); // a reload: the page goes, no Leave is sent
-    await expect.poll(() => seatState(session, seatA), { timeout: 15000 }).toBe('claimed-disconnected');
-    await expect(p.player.getByTestId('join-panel')).toBeVisible({ timeout: 20000 });
-    await expect(seatOption(p.player, 'Aria — taken')).toBeDisabled();
-    await expect(p.player.getByTestId('join-seat-help')).toBeVisible();
-    await expect(p.player.getByTestId('join-seat-help')).toHaveText('Taken seats are in use. If one is yours (for example after reloading this page), ask the DM to reset it, then join again.');
-    await expect(p.player.getByTestId('join-note')).toHaveText('Every seat is taken right now. Waiting for the host…');
-    await expect(p.player.getByTestId('join-room')).toBeDisabled();
-
-    await seatAction(session, seatA, 'reset');
-    await expect(seatOption(p.player, 'Aria')).toBeEnabled();
-    await expect(p.player.getByTestId('join-seat-help')).toBeHidden();
-    expect(await chooseSeat(p.player, 'Aria')).toBe('Joined as Aria');
-    // No reclaim was attempted: the page never sent a rejoin-request (it keeps no credential).
-    expect(await p.player.evaluate(() => window.__lsLog.filter((m) => m.type === 'join-result').map((m) => m.accepted))).toEqual([true]);
+    await expect(p.player.getByTestId('join-status')).toHaveText('Joined as Aria', { timeout: 30000 });
+    await expect(p.player.getByTestId('player')).toHaveAttribute('data-state', 'connected', { timeout: 15000 });
+    await expect(p.player.getByTestId('map-section')).toBeVisible();
+    // Reconnecting straight from the start: the join form was never shown.
+    const seen = await states(p.player);
+    expect(seen[0]).toBe('reconnecting');
+    expect(seen.filter((x) => x === 'ready-to-join' || x === 'join-rejected' || x === 'seat-not-restored')).toEqual([]);
+    expect(await p.player.getByTestId('join-panel').isHidden()).toBe(true);
+    await expect.poll(() => seatState(session, seatA)).toBe('claimed');
+    // The reclaim rotated the credential: the stored one is the new one, for the same seat.
+    const after = await seatRecord(p.player);
+    expect(after.seatId).toBe(seatA);
+    expect(after.credential).not.toBe(before.credential);
+    expect((await playerLog(p.player)).filter((m) => m.type === 'join-result').map((m) => m.accepted)).toEqual([true]);
+    expect((await diagnostics(p.player)).recovery).toMatchObject({ mode: 'idle', reconnectSucceeded: 1, automaticRejoinSent: 1 });
 
     expect(hostErrors).toEqual([]);
     expect(p.errors).toEqual([]);

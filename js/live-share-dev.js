@@ -14,8 +14,9 @@
  * when the session ends (asset-cache.js). The structured map never waits for them.
  * Milestone 5B.2: the player speaks protocol v1 (protocol-v1.js). Once connected it is shown the
  * host's admission state (seats, lock, whether a password is needed), joins a seat, and only then is
- * sent the map (surface-snapshot) and may ask for assets. The seat credential the host returns is not
- * kept or stored: there is no automatic reconnect yet (Milestone 7).
+ * sent the map (surface-snapshot) and may ask for assets.
+ * Milestone 7A.2: the seat id and credential the host returns are kept in this tab's sessionStorage,
+ * so a reload or a lost connection takes the seat back by itself (see "Player" below).
  * Milestone 5B.3: the product join screen (seat, password when required, Join Room), its progress
  * and its reason-specific messages; diagnostics move into a collapsed troubleshooting section.
  * Milestone 6: map pings. A click or tap on the shown map (a press that didn't pan, player-view.js)
@@ -49,6 +50,8 @@ import { createSnapshotReceiver } from './modules/live-share/battlemap-snapshot.
 import { renderBattleMapSnapshot, setPlayerView, computeViewBox } from './modules/live-share/battlemap-view.js';
 import { createPlayerView } from './modules/live-share/player-view.js';
 import { createPingLayer } from './modules/live-share/ping-layer.js';
+import { createSeatRecoveryStore } from './modules/live-share/seat-recovery-store.js';
+import { createPlayerRecovery } from './modules/live-share/player-recovery.js';
 // Built-in token images by preset id (2.3.30); published as globalThis.BattleMapTokenPresets.
 import './modules/battle-map-token-presets.js';
 
@@ -97,9 +100,13 @@ async function prepareIceServers() {
   return iceServers;
 }
 
+// Live values copied into the diagnostics at each render (counts and states only).
+const diagnosticsSources = {};
+
 function renderDiagnostics() {
   // Includes non-fatal relay problems (ignored frames, messages for a peer that already left).
   if (signaling && signaling.lastError) diag.signalingError = signaling.lastError;
+  for (const [key, read] of Object.entries(diagnosticsSources)) diag[key] = read();
   $('ls-diag').textContent = JSON.stringify(diag, null, 2);
 }
 
@@ -272,22 +279,64 @@ function initHost() {
 // that only decides what is shown; whether this player is admitted is the host's decision alone, and
 // nothing about the map is drawn or requested before the host's accepted join-result.
 //
-//   connecting        preparing the connection, reaching the relay and the host
-//   waiting-for-room  connected; waiting for the host's room state
-//   ready-to-join     the join form (seat, password if required, Join Room)
-//   joining           one join request sent; the form is held until the host answers
-//   join-rejected     the host refused; still on the join form, with the reason
-//   joined-loading    admitted; waiting for the shared map
-//   connected         admitted and showing the map (or told that none is shared yet)
-//   session-ended     the host ended it, removed this player, or the player left
-//   host-disconnected the connection to the host was lost
-//   unable-to-connect the session could not be reached
+//   connecting          preparing the connection, reaching the relay and the host
+//   waiting-for-room    connected; waiting for the host's room state
+//   ready-to-join       the join form (seat, password if required, Join Room)
+//   joining             one join request sent; the form is held until the host answers
+//   join-rejected       the host refused; still on the join form, with the reason
+//   joined-loading      admitted; waiting for the shared map
+//   connected           admitted and showing the map (or told that none is shared yet)
+//   reconnecting        (7A.2) taking this player's seat back by itself: after a reload, or after the
+//                       connection was lost; the last map stays on screen, marked not live
+//   reconnect-failed    (7A.2) the retries ran out; Try again starts over (the seat record is kept)
+//   seat-not-restored   (7A.2) the host can't give the seat back; the join form, to join normally
+//   session-ended       the host ended it, removed this player, or the player left
+//   host-disconnected   the connection to the host was lost (and there is no seat to reconnect to)
+//   unable-to-connect   the session could not be reached
 //
-// There is no reconnect (Milestone 7): reloading or losing the connection leaves this player's seat
-// reserved on the host, and the page says to ask the DM to reset it. The seat credential in the
-// join-result is not kept.
+// Milestone 7A.2, reconnect (player-recovery.js, seat-recovery-store.js, reconnect-scheduler.js):
+//   - The page keeps the seat id and credential the host returned in this tab's sessionStorage (never
+//     anything typed). A reload, or a lost connection, reconnects with a fresh relay connection, peer
+//     connection and data channel and, once the host's admission-state arrives, sends one
+//     rejoin-request. The host (7A.1) gives the seat back even if it still sees the old connection, and
+//     rotates the credential, which replaces the stored one.
+//   - Leave clears the record before telling the host. Every session-ended reason clears it. A record
+//     the host no longer honors is answered invalid-credential, which clears it: "Your previous seat
+//     can no longer be restored." and the normal join form.
+//   - Only while the DM's Live Share page stays open: closing or reloading it still ends the room (host
+//     recovery is 7B/7C). Keeping the map converged across a host restart, and resetting the asset
+//     cache's transfers for a new connection, is 7A.3.
+//
+// Each connection is one TRANSPORT (relay socket + peer link) with a generation number. Opening a new
+// one retires the old one first, and every callback checks its generation, so nothing from an old or
+// abandoned connection can change the page, send a request or save a credential.
+//
+// Two stale-work guards, with different jobs:
+//   - the page's transport generation (`gen`, checked by live()) owns the page's own transport state:
+//     whether a continuation or callback may create a relay socket or peer link, install it as the
+//     current `signaling` / `link`, or touch the screen. It also covers what runs before the controller
+//     can know about it: openTransport() awaits the TURN credentials first, and an attempt retired during
+//     that await (its 25 s deadline) resumes later on its own (tested: "TURN request is in flight");
+//   - the controller's attempt token (player-recovery.js) owns the recovery decisions: whether a
+//     rejoin-request is sent, a join-result is acted on (credential saved, seat restored, record cleared)
+//     and a failure is counted or retried.
 
-const STATES = Object.freeze(['connecting', 'waiting-for-room', 'ready-to-join', 'joining', 'join-rejected', 'joined-loading', 'connected', 'session-ended', 'host-disconnected', 'unable-to-connect']);
+const STATES = Object.freeze([
+  'connecting',
+  'waiting-for-room',
+  'ready-to-join',
+  'joining',
+  'join-rejected',
+  'joined-loading',
+  'connected',
+  'reconnecting',
+  'reconnect-failed',
+  'seat-not-restored',
+  'session-ended',
+  'host-disconnected',
+  'unable-to-connect',
+]);
+const JOIN_FORM_STATES = new Set(['ready-to-join', 'joining', 'join-rejected', 'seat-not-restored']);
 
 // What a refused join means to the player (protocol-v1 JOIN_REJECT_REASONS; fixed codes only).
 const JOIN_REFUSED = {
@@ -312,6 +361,12 @@ const SESSION_ENDED = {
 };
 const VERSION_MISMATCH = "The host is using a different version of The DM's Toolbox. Reload this page and try again.";
 const CONNECTION_LOST = 'Connection to the host was lost.';
+// Milestone 7A.2 (fixed text: never a credential, peer id or relay detail).
+const RECONNECTING = 'Connection lost. Reconnecting…';
+const RECONNECTING_RELOAD = 'Reconnecting to your seat…';
+const RECONNECT_FAILED = "Couldn't reconnect. Check your connection and try again.";
+const SEAT_NOT_RESTORED = 'Your previous seat can no longer be restored.';
+const SESSION_GONE = 'This Live Share session is no longer running.';
 // Connection problems the player can act on, by signaling error code; anything else is generic.
 const SIGNALING_FAILED = {
   'no-host': "This Live Share session isn't running. The link may be old, or your DM hasn't started it yet.",
@@ -328,13 +383,15 @@ function describePlayerFailure(failure) {
 const sameMap = (a, b) =>
   a.map.width === b.map.width && a.map.height === b.map.height && a.mapTransform.scale === b.mapTransform.scale && a.mapTransform.x === b.mapTransform.x && a.mapTransform.y === b.mapTransform.y;
 
-async function initPlayer(roomId) {
+function initPlayer(roomId) {
   diag.role = 'player';
   diag.roomFound = null;
   $('ls-player').classList.remove('d-none');
-  let link = null;
-  let ended = false;
-  let seat = null; // { id, name } once admitted (the credential is not kept)
+  let link = null; // the current transport's peer link
+  let gen = 0; // the current transport's generation; every transport callback checks it
+  let admitted = false; // the current transport has been admitted by the host
+  let ended = false; // terminal: this page connects to nothing again
+  let seat = null; // { id, name } of the seat this player holds (kept while reconnecting to it)
   let room = null; // the host's last admission state
   let mapShared = null; // from session-state: whether the DM shares a Battle Map (null: not told yet)
   diag.admission = 'not joined';
@@ -346,9 +403,9 @@ async function initPlayer(roomId) {
     state = next;
     $('ls-player').dataset.state = next;
     diag.playerState = next;
-    const joinForm = next === 'ready-to-join' || next === 'joining' || next === 'join-rejected';
-    $('ls-join').classList.toggle('d-none', !joinForm);
+    $('ls-join').classList.toggle('d-none', !JOIN_FORM_STATES.has(next));
     $('ls-session').classList.toggle('d-none', !seat);
+    $('ls-retry').classList.toggle('d-none', next !== 'reconnect-failed');
     renderDiagnostics();
   };
   const setStatus = (text) => {
@@ -363,6 +420,22 @@ async function initPlayer(roomId) {
     return !!(encoded.ok && link && link.send(encoded.text));
   };
 
+  // ---- Seat recovery (7A.2) ----
+  const store = createSeatRecoveryStore();
+  const recovery = createPlayerRecovery({
+    roomId,
+    store,
+    openAttempt: (token) => openTransport(token),
+    closeAttempt: () => closeTransport(),
+    sendRejoin: (token, fields) => recovery.isCurrent(token) && sendV1('rejoin-request', fields),
+    onEvent: (event, detail) => onRecoveryEvent(event, detail),
+    hidden: document.visibilityState === 'hidden',
+  });
+  const recovering = () => recovery.mode === 'recovering';
+  document.addEventListener('visibilitychange', () => recovery.setHidden(document.visibilityState === 'hidden'));
+  window.addEventListener('online', () => recovery.online());
+  $('ls-retry').addEventListener('click', () => recovery.retry());
+
   // ---- Join form ----
   // Updated in place from each admission state, never rebuilt, so the focused control, the selected
   // seat and a typed password survive updates about other seats.
@@ -375,7 +448,7 @@ async function initPlayer(roomId) {
   const chosen = () => (room ? room.seats.find((s) => s.id === select.value) || null : null);
   const canSubmit = () => {
     const s = chosen();
-    return !!(room && !room.locked && s && s.available && (!room.passwordRequired || password.value.length > 0) && state !== 'joining');
+    return !!(room && JOIN_FORM_STATES.has(state) && !room.locked && s && s.available && (!room.passwordRequired || password.value.length > 0) && state !== 'joining');
   };
   const refreshSubmit = () => {
     submit.disabled = !canSubmit();
@@ -431,13 +504,13 @@ async function initPlayer(roomId) {
     refreshSubmit();
   };
   select.addEventListener('change', () => {
-    if (state === 'join-rejected') setError('');
+    if (state === 'join-rejected' || state === 'seat-not-restored') setError('');
     refreshSubmit();
   });
   password.addEventListener('input', refreshSubmit);
   $('ls-join-form').addEventListener('submit', (e) => {
     e.preventDefault();
-    if (!canSubmit()) return; // also stops a second Enter / click while joining
+    if (!canSubmit() || recovering()) return; // also stops a second Enter / click while joining
     const s = chosen();
     const fields = { seatId: s.id, ...(room.passwordRequired ? { password: password.value } : {}) };
     if (!sendV1('join-request', fields)) return;
@@ -458,12 +531,16 @@ async function initPlayer(roomId) {
     // Focus where the player fixes it.
     (reason === 'bad-password' && room && room.passwordRequired ? password : select).focus();
   };
+  // Admitted, by a normal join or a reclaim: the seat is the host's answer, never the form's choice.
   const joinAccepted = (accepted) => {
     seat = accepted;
+    admitted = true;
     password.value = ''; // not needed any more, and not left in the page
     setError('');
+    $('ls-join-fields').disabled = false;
     diag.admission = 'joined';
     $('ls-join-status').textContent = `Joined as ${seat.name}`;
+    $('ls-leave').disabled = false;
     setStatus('Connected to host');
     setState('joined-loading');
     showMapWaiting();
@@ -473,16 +550,17 @@ async function initPlayer(roomId) {
   // ---- Map ----
   // The Battle Map, once admitted: newest revision wins, older ones are ignored.
   let latest = null;
+  let mapStale = false; // the map shown is from before a lost connection, not live
   const assets = createAssetCache({
-    requestAssets: (ids) => link && seat && link.send(encodeAssetRequest(PROTOCOL_V1, ids)),
+    requestAssets: (ids) => link && admitted && link.send(encodeAssetRequest(PROTOCOL_V1, ids)),
     onReady: () => draw(),
   });
   const showMapWaiting = () => {
     const waiting = $('ls-map-waiting');
-    const text = latest ? '' : mapShared === false ? "The DM isn't sharing a map yet. It will appear here when they do." : seat ? 'Loading map…' : '';
+    const text = latest ? '' : mapShared === false ? "The DM isn't sharing a map yet. It will appear here when they do." : admitted ? 'Loading map…' : '';
     waiting.textContent = text;
-    waiting.classList.toggle('d-none', !text || !seat || ended);
-    if (seat && !ended && (latest || mapShared === false)) setState('connected');
+    waiting.classList.toggle('d-none', !text || !admitted || ended);
+    if (admitted && !ended && (latest || mapShared === false)) setState('connected');
   };
   // ---- Pings (Milestone 6) ----
   // Only the host's accepted pings are drawn: a tap sends a request and shows nothing by itself, so
@@ -498,9 +576,10 @@ async function initPlayer(roomId) {
   const pingDiag = () => ({ ...pingCounts, ...pings.stats() });
   diag.pings = pingDiag();
   const r2 = (n) => Math.round(n * 100) / 100;
-  // A ping needs a joined player looking at a live map: not while joining, loading, ended or cut off.
-  // A background image still loading doesn't matter: a ping is a point on the structured map.
-  const canPing = () => !!(state === 'connected' && seat && !ended && latest && link && link.opened && !diag.versionMismatch);
+  // A ping needs a joined player looking at a live map: not while joining, loading, reconnecting,
+  // ended or cut off. A background image still loading doesn't matter: a ping is a point on the
+  // structured map.
+  const canPing = () => !!(state === 'connected' && admitted && !ended && latest && !mapStale && link && link.opened && !diag.versionMismatch);
   const requestPing = (world) => {
     if (!canPing()) return;
     // On the map only: the area the host accepts (the fitted rectangle, the map and its contents).
@@ -510,7 +589,7 @@ async function initPlayer(roomId) {
     diag.pings = pingDiag();
   };
   const showPing = (ping) => {
-    if (!seat || ended || !latest || ping.surface !== 'battle-map') return;
+    if (!admitted || ended || !latest || ping.surface !== 'battle-map') return;
     pingCounts.received += 1;
     pings.show(ping, latest.grid.size);
     pings.attach($('ls-map'));
@@ -566,6 +645,14 @@ async function initPlayer(roomId) {
     diag.assets = assets.stats();
     renderDiagnostics();
   };
+  const setMapStatus = (text) => {
+    $('ls-map-status').textContent = text;
+  };
+  const markMapLive = (revision) => {
+    mapStale = false;
+    $('ls-map-section').classList.remove('ls-map-disconnected');
+    setMapStatus(`Live — revision ${revision}`);
+  };
   const receiver = createSnapshotReceiver({
     onApply: (snapshot) => {
       // A different map (another image size or map transform) starts fitted; any other update
@@ -575,24 +662,24 @@ async function initPlayer(roomId) {
       assets.sync(snapshot);
       draw();
       $('ls-map-section').classList.remove('d-none');
-      setMapStatus(`Live — revision ${snapshot.revision}`);
+      markMapLive(snapshot.revision);
       showMapWaiting();
     },
   });
   diag.snapshots = receiver.stats();
   diag.assets = assets.stats();
-  const setMapStatus = (text) => {
-    $('ls-map-status').textContent = text;
-  };
   // A lost connection keeps the last map on screen, marked as no longer live.
   const markMapDisconnected = () => {
     if (receiver.lastAppliedRevision > 0) {
+      mapStale = true;
       setMapStatus(`Disconnected — showing the last map received (revision ${receiver.lastAppliedRevision})`);
       $('ls-map-section').classList.add('ls-map-disconnected');
     }
   };
 
   // ---- Ending ----
+  // The page stops connecting. Whether the seat record goes is the caller's decision (endSession):
+  // a page being unloaded (pagehide) keeps it, so a reload can reconnect.
   const leave = (status, next = 'session-ended') => {
     if (ended) return;
     ended = true;
@@ -602,19 +689,25 @@ async function initPlayer(roomId) {
     // The session is over: every received image is released; the structured map stays.
     assets.dispose();
     draw();
-    if (link) link.close();
-    if (signaling) signaling.close();
+    closeTransport();
     $('ls-leave').disabled = true;
     $('ls-map-waiting').classList.add('d-none');
     if (status) setStatus(status);
     setState(next);
   };
+  // A definitive end for this player (removed, the session ended, left): the seat record goes first.
+  const endSession = (status, next = 'session-ended') => {
+    recovery.terminal();
+    leave(status, next);
+  };
 
-  // Leave Session tells the host first, so the seat is released (not kept for a reconnect); the host
-  // answers session-ended 'left', or the page leaves anyway after a second. Closing or reloading the
-  // page is not a leave: no leave is sent, and the seat stays reserved on the host.
+  // Leave Session: the record goes FIRST (so nothing in this page or after a reload reconnects), then
+  // the host is told, so the seat is released (not kept for a reconnect); the host answers
+  // session-ended 'left', or the page leaves anyway after a second. Closing or reloading the page is
+  // not a leave: no leave is sent, and the seat stays reserved on the host for the reload to reclaim.
   $('ls-leave').addEventListener('click', () => {
-    if (seat && sendV1('leave', {})) {
+    recovery.terminal();
+    if (admitted && sendV1('leave', {})) {
       $('ls-leave').disabled = true;
       setStatus('Leaving…');
       setTimeout(() => leave('You left the session.'), 1000);
@@ -622,116 +715,235 @@ async function initPlayer(roomId) {
   });
   window.addEventListener('pagehide', () => leave());
 
+  // ---- Recovery events ----
+  function onRecoveryEvent(event, detail = {}) {
+    if (ended) return;
+    if (event === 'reconnecting') {
+      setError('');
+      $('ls-map-waiting').classList.add('d-none');
+      setStatus(detail.reload ? RECONNECTING_RELOAD : RECONNECTING);
+      setState('reconnecting');
+    } else if (event === 'recovered') {
+      diag.recoverySaved = detail.saved; // false: still joined, but a later reload can't reconnect
+      joinAccepted(detail.seat);
+    } else if (event === 'failed') {
+      closeTransport();
+      setStatus(RECONNECT_FAILED);
+      setState('reconnect-failed');
+    } else if (event === 'seat-not-restored') {
+      // The host keeps nothing for this player: the normal join form on this same connection.
+      seat = null;
+      admitted = false;
+      diag.admission = 'not joined';
+      password.value = '';
+      $('ls-join-fields').disabled = false;
+      setStatus(SEAT_NOT_RESTORED);
+      setState('seat-not-restored');
+      setError(SEAT_NOT_RESTORED);
+      if (room) renderRoom(room);
+      refreshSubmit();
+    } else if (event === 'ended') {
+      leave(detail.reason === 'host-left' ? SIGNALING_FAILED['host-left'] : SESSION_ENDED.ended);
+    } else if (event === 'gone') {
+      leave(SESSION_GONE);
+    } else if (event === 'version-mismatch') {
+      diag.versionMismatch = true;
+      setDetail('The host sent a message in another Live Share protocol version.');
+      leave(VERSION_MISMATCH, 'unable-to-connect');
+    }
+  }
+
+  // The admitted connection was lost (not a removal or a leave): reconnect to the seat if there is a
+  // record; otherwise say the connection was lost, as before 7A.2.
+  function connectionLost() {
+    if (ended) return;
+    admitted = false;
+    clearPings(); // pings are only for the moment: none survive a lost connection, none are replayed
+    markMapDisconnected();
+    if (recovery.connectionLost()) return;
+    setStatus(CONNECTION_LOST);
+    const lostGen = gen;
+    // When the host ends the session the data channel can close a moment before the relay's
+    // "host left" arrives; keep listening briefly so the player is told the real reason.
+    setTimeout(() => {
+      if (lostGen === gen) leave(null, 'host-disconnected');
+    }, 2000);
+  }
+
   // ---- Connection ----
-  // TURN credentials first: once the relay says "welcome" the host's offer follows at once, so the
-  // peer connection must be ready to take it.
-  setState('connecting');
-  setStatus('Connecting to the host…');
-  const iceServers = await prepareIceServers();
-  if (ended) return;
+  // One transport at a time: a new one retires the old (its callbacks are dead from that moment).
+  function closeTransport() {
+    gen += 1;
+    admitted = false;
+    const l = link;
+    const s = signaling;
+    link = null;
+    signaling = null;
+    if (l) l.close();
+    if (s) s.close();
+  }
 
-  signaling = new SignalingClient({ relayUrl, roomId, role: 'peer' });
-  trackSignaling(signaling);
+  // A fresh transport: relay socket, then (on "welcome") a peer link answering the host's offer.
+  // `token` is the recovery attempt it belongs to (0: a normal connection, no recovery).
+  async function openTransport(token = 0) {
+    closeTransport();
+    const myGen = gen;
+    const live = () => myGen === gen && !ended;
+    // For a recovery attempt: ignore everything once it is no longer the current attempt.
+    const attempt = token !== 0;
+    // TURN credentials first: once the relay says "welcome" the host's offer follows at once, so the
+    // peer connection must be ready to take it.
+    const iceServers = await prepareIceServers();
+    if (!live()) return;
 
-  signaling.on('ready', () => {
-    diag.roomFound = true;
-    link = new PeerLink({ role: 'player', sendSignal: (data) => signaling.sendSignal(data), iceServers, ...linkOptions });
-    link.on('diagnostics', ({ snapshot }) => {
-      diag.peers.host = snapshot;
-      renderDiagnostics();
+    const sig = new SignalingClient({ relayUrl, roomId, role: 'peer' });
+    signaling = sig;
+    trackSignaling(sig);
+
+    sig.on('ready', () => {
+      if (!live()) return;
+      diag.roomFound = true;
+      const l = new PeerLink({ role: 'player', sendSignal: (data) => sig.sendSignal(data), iceServers, ...linkOptions });
+      link = l;
+      l.on('diagnostics', ({ snapshot }) => {
+        if (!live()) return;
+        diag.peers.host = snapshot;
+        renderDiagnostics();
+      });
+      l.on('open', () => {
+        if (!live()) return;
+        if (attempt) return; // a reconnect stays "reconnecting" until the host has given the seat back
+        setStatus('Connected to host');
+        setState('waiting-for-room');
+        $('ls-join-note').textContent = 'Waiting for the room…';
+      });
+      l.on('message', ({ data }) => {
+        if (!live()) return;
+        onMessage(token, data);
+      });
+      l.on('failed', (failure) => {
+        if (!live()) return;
+        setDetail(describeFailure(failure));
+        if (attempt && recovery.isCurrent(token)) return recovery.attemptFailed(token);
+        if (admitted) return connectionLost();
+        if (recovering()) return; // a connection replaced by a running recovery
+        leave(describePlayerFailure(failure), 'unable-to-connect');
+      });
+      l.on('close', () => {
+        if (!live()) return;
+        if (attempt && recovery.isCurrent(token)) return recovery.attemptFailed(token);
+        if (admitted) return connectionLost();
+        if (recovering()) return;
+        // Not joined: there is no seat to reconnect to. Say so, as before 7A.2.
+        setStatus(CONNECTION_LOST);
+        const lostGen = gen;
+        setTimeout(() => {
+          if (lostGen === gen) leave(null, 'host-disconnected');
+        }, 2000);
+      });
+      l.start();
     });
-    link.on('open', () => {
-      setStatus('Connected to host');
-      setState('waiting-for-room');
-      $('ls-join-note').textContent = 'Waiting for the room…';
+    sig.on('signal', ({ from, data }) => {
+      if (live() && from === 'host' && link) link.handleSignal(data);
     });
-    link.on('message', ({ data }) => {
-      if (ended) return;
-      const parsed = parseHostMessage(data);
-      if (!parsed.ok) {
-        // Legacy, development only: the Milestone 0 test host's v0 "hello" (no game state).
-        const legacy = typeof data === 'string' ? parseChannelMessage(data) : null;
-        if (legacy && legacy.ok && legacy.message.type === 'hello') {
-          $('ls-received').textContent = legacy.message.text;
-          $('ls-hello').classList.remove('d-none');
-          diag.lastReceived = legacy.message.text;
-          renderDiagnostics();
-          return;
-        }
-        diag.lastProtocolError = parsed.error;
-        // A host speaking another protocol version: a different build of the Toolbox.
-        if (parsed.error === 'unsupported protocol version' && !diag.versionMismatch) {
-          diag.versionMismatch = true;
-          setStatus(VERSION_MISMATCH);
-          setDetail('The host sent a message in another Live Share protocol version.');
-        }
-        if (parsed.type === 'surface-snapshot') receiver.reject(parsed.error);
-        diag.snapshots = receiver.stats();
-        if (parsed.type && parsed.type.startsWith('asset-')) diag.assetProtocolErrors = (diag.assetProtocolErrors || 0) + 1;
+    sig.on('closed', ({ error }) => {
+      if (!error || !live()) return;
+      if (error.code === 'no-host') diag.roomFound = false;
+      setDetail(`Signaling failure: ${error.message}`);
+      if (attempt && recovery.isCurrent(token)) return recovery.attemptFailed(token, { code: error.code });
+      // The host ended the session (the relay says so): definitive, whatever else is going on.
+      if (error.code === 'host-left') return endSession(SIGNALING_FAILED['host-left']);
+      if (admitted) return connectionLost();
+      if (recovering()) return;
+      // Lost after connecting: the host is gone; never connected: the session couldn't be reached.
+      if (link && link.opened) return leave(CONNECTION_LOST, 'host-disconnected');
+      leave(SIGNALING_FAILED[error.code] || UNABLE_TO_CONNECT, 'unable-to-connect');
+    });
+
+    sig.connect();
+    renderDiagnostics();
+  }
+
+  // One message from the current transport's host. `token`: its recovery attempt (0: none).
+  function onMessage(token, data) {
+    const parsed = parseHostMessage(data);
+    if (!parsed.ok) {
+      // Legacy, development only: the Milestone 0 test host's v0 "hello" (no game state).
+      const legacy = typeof data === 'string' ? parseChannelMessage(data) : null;
+      if (legacy && legacy.ok && legacy.message.type === 'hello') {
+        $('ls-received').textContent = legacy.message.text;
+        $('ls-hello').classList.remove('d-none');
+        diag.lastReceived = legacy.message.text;
         renderDiagnostics();
         return;
       }
-      const { message } = parsed;
-      if (message.type === 'admission-state') {
-        if (!seat) renderRoom(message);
-      } else if (message.type === 'join-result') {
-        if (seat) return;
-        // Accepted: the host has admitted this connection, so the page follows it. A refusal is shown
-        // only as the answer to the request this form is waiting on.
-        if (message.accepted) joinAccepted(message.seat);
-        else if (state === 'joining') joinRefused(message.reason);
-      } else if (message.type === 'session-state') {
-        const map = message.surfaces.find((s) => s.surface === 'battle-map');
-        mapShared = !!(map && map.available);
-        showMapWaiting();
-      } else if (message.type === 'session-ended') {
-        diag.sessionEnded = message.reason;
-        leave(SESSION_ENDED[message.reason]);
-      } else if (message.type === 'surface-snapshot') {
-        if (message.surface !== 'battle-map' || !seat) return;
-        receiver.receive(message.snapshot);
-        diag.snapshots = receiver.stats();
-        renderDiagnostics();
-      } else if (message.type === 'asset-meta') {
-        if (seat) assets.handleMeta(message.asset);
-      } else if (message.type === 'asset-chunk') {
-        if (seat) assets.handleChunk(message);
-      } else if (message.type === 'asset-abort') {
-        if (seat) assets.handleAbort(message);
-        diag.assets = assets.stats();
-      } else if (message.type === 'map-ping') {
-        showPing(message);
+      diag.lastProtocolError = parsed.error;
+      // A host speaking another protocol version: a different build of the Toolbox.
+      if (parsed.error === 'unsupported protocol version' && !diag.versionMismatch) {
+        if (recovery.isCurrent(token)) return void recovery.versionMismatch(token);
+        diag.versionMismatch = true;
+        setStatus(VERSION_MISMATCH);
+        setDetail('The host sent a message in another Live Share protocol version.');
       }
-    });
-    link.on('failed', (failure) => {
-      setDetail(describeFailure(failure));
-      leave(describePlayerFailure(failure), 'unable-to-connect');
-    });
-    link.on('close', () => {
-      if (ended) return;
-      // When the host ends the session the data channel can close a moment before the relay's
-      // "host left" arrives; keep listening briefly so the player is told the real reason.
-      setStatus(CONNECTION_LOST);
-      clearPings();
-      markMapDisconnected();
-      setTimeout(() => leave(null, 'host-disconnected'), 2000);
-    });
-    link.start();
-  });
-  signaling.on('signal', ({ from, data }) => {
-    if (from === 'host' && link) link.handleSignal(data);
-  });
-  signaling.on('closed', ({ error }) => {
-    if (!error) return;
-    if (error.code === 'no-host') diag.roomFound = false;
-    setDetail(`Signaling failure: ${error.message}`);
-    if (error.code === 'host-left') return leave(SIGNALING_FAILED['host-left']);
-    // Lost after connecting: the host is gone; never connected: the session couldn't be reached.
-    if (link && link.opened) return leave(CONNECTION_LOST, 'host-disconnected');
-    leave(SIGNALING_FAILED[error.code] || UNABLE_TO_CONNECT, 'unable-to-connect');
-  });
+      if (parsed.type === 'surface-snapshot') receiver.reject(parsed.error);
+      diag.snapshots = receiver.stats();
+      if (parsed.type && parsed.type.startsWith('asset-')) diag.assetProtocolErrors = (diag.assetProtocolErrors || 0) + 1;
+      renderDiagnostics();
+      return;
+    }
+    const { message } = parsed;
+    if (message.type === 'admission-state') {
+      if (admitted) return;
+      renderRoom(message);
+      // A reconnect attempt: the host's room state proves a current session answered; the one
+      // rejoin-request goes now (repeated admission states send nothing more).
+      recovery.admissionState(token);
+    } else if (message.type === 'join-result') {
+      if (admitted) return;
+      const outcome = recovery.joinResult(token, message);
+      if (outcome !== 'ignore') return; // the recovery handled it (its events update the page)
+      // Accepted: the host has admitted this connection, so the page follows it. A refusal is shown
+      // only as the answer to the request this form is waiting on.
+      if (message.accepted) {
+        // Only the host's answer is saved: the seat it gave and the credential it issued.
+        recovery.joined(message.seat.id, message.credential);
+        joinAccepted(message.seat);
+      } else if (state === 'joining') joinRefused(message.reason);
+    } else if (message.type === 'session-state') {
+      if (!admitted) return;
+      const map = message.surfaces.find((s) => s.surface === 'battle-map');
+      mapShared = !!(map && map.available);
+      showMapWaiting();
+    } else if (message.type === 'session-ended') {
+      // Every reason is definitive: the record goes, and nothing reconnects (not even a reload).
+      diag.sessionEnded = message.reason;
+      endSession(SESSION_ENDED[message.reason]);
+    } else if (message.type === 'surface-snapshot') {
+      if (message.surface !== 'battle-map' || !admitted) return;
+      receiver.receive(message.snapshot);
+      // Back after a lost connection, and the host sends the revision already shown: it is current.
+      // (A host whose revisions restarted is not handled here: 7A.3.)
+      if (mapStale && latest && message.snapshot.revision === receiver.lastAppliedRevision) markMapLive(receiver.lastAppliedRevision);
+      diag.snapshots = receiver.stats();
+      renderDiagnostics();
+    } else if (message.type === 'asset-meta') {
+      if (admitted) assets.handleMeta(message.asset);
+    } else if (message.type === 'asset-chunk') {
+      if (admitted) assets.handleChunk(message);
+    } else if (message.type === 'asset-abort') {
+      if (admitted) assets.handleAbort(message);
+      diag.assets = assets.stats();
+    } else if (message.type === 'map-ping') {
+      showPing(message);
+    }
+  }
 
-  signaling.connect();
+  // ---- Start ----
+  setState('connecting');
+  setStatus('Connecting to the host…');
+  // A seat record for this room (a reload): reconnect to it, never showing the join form first.
+  if (!recovery.beginFromStorage()) openTransport(0);
+  diagnosticsSources.recovery = () => recovery.stats();
   renderDiagnostics();
 }
 

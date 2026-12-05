@@ -480,8 +480,8 @@ test.describe('Live Share admission on real peers (5B.2)', () => {
     await a.context.close();
   });
 
-  // Milestone 7A.1: no product page sends a rejoin-request yet (7A.2), so the reclaim goes down the raw
-  // channel, as above. The old player's connection is still open on both ends when the reclaim arrives.
+  // Milestone 7A.1: the reclaim goes down the raw channel, as above (a test page with the credential
+  // the host returned; 7A.2's product page sends the same rejoin-request itself). The old player's connection is still open on both ends when the reclaim arrives.
   test('a valid credential takes over a seat whose player is still connected: the old link is closed quietly, the new one gets the map', async ({ browser }) => {
     test.setTimeout(90000);
     const { hostContext, host, session, hostErrors, joinUrl, moveAndSave } = await dmWithMap(browser);
@@ -502,14 +502,19 @@ test.describe('Live Share admission on real peers (5B.2)', () => {
     expect(result.credential).not.toBe(credentialA);
     await expect.poll(() => playerRevision(back.player), { timeout: 15000 }).toBeGreaterThan(0);
 
-    // The old player: its connection closed, never told it was removed (no session-ended).
-    await expect(a.player.getByTestId('player-status')).toHaveText('Connection to the host was lost.', { timeout: 15000 });
+    // The old player: its connection closed, never told it was removed (no session-ended). It tries
+    // to reconnect with the credential it holds (7A.2), which the takeover spent: the host answers
+    // invalid-credential, so it stops, with its record cleared, on the normal join form.
+    await expect(a.player.getByTestId('player')).toHaveAttribute('data-state', 'seat-not-restored', { timeout: 30000 });
+    await expect(a.player.getByTestId('player-status')).toHaveText('Your previous seat can no longer be restored.');
     expect((await playerLog(a.player)).filter((m) => m.type === 'session-ended')).toEqual([]);
+    expect(await a.player.evaluate(() => Object.keys(sessionStorage).filter((k) => k.startsWith('dmtoolbox.liveShare.seat.v1:')))).toEqual([]);
     const aRevision = await playerRevision(a.player);
 
     // On the host: one seat, claimed by the new connection; the old link's close changed nothing.
     await expect.poll(() => seatState(session, seatA)).toBe('claimed');
-    await expect(playerCount(session)).toHaveText('1 player joined', { timeout: 10000 });
+    // The old page is connected again, on the join form: waiting to join, not admitted.
+    await expect(playerCount(session)).toHaveText('1 player joined · 1 waiting to join', { timeout: 10000 });
     // The diagnostics panel is re-rendered on a timer, so wait for it rather than read it once.
     await expect.poll(async () => (await diagnostics(host)).players.replaced, { timeout: 10000 }).toBe(1);
     expect((await diagnostics(host)).players).toMatchObject({ admitted: 1, replaced: 1, sendsBlocked: 0 });

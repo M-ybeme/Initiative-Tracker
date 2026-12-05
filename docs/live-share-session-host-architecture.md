@@ -945,7 +945,7 @@ The first thing a player does rather than watches: a player points at a spot on 
 
 ### 6.8 Connected-seat takeover (Milestone 7A.1, 2026-12-03)
 
-The foundation for ordinary mobile reconnect. It replaces the Milestone 5 reclaim rule (§6.3). Milestone 7 is not complete: no product page sends a `rejoin-request` yet (7A.2), so the takeover is reachable only at protocol level and in tests.
+The foundation for ordinary mobile reconnect. It replaces the Milestone 5 reclaim rule (§6.3). Milestone 7 is not complete. Since 7A.2 (§6.9) the player page sends the `rejoin-request` itself, after a reload or a lost connection.
 
 **The rule:** the credential is the authority.
 - A valid current credential reclaims its seat whether the old claim is `claimed-disconnected` or still `claimed`.
@@ -960,7 +960,7 @@ The foundation for ordinary mobile reconnect. It replaces the Milestone 5 reclai
 **The handoff** (admission.js, then session-players.js):
 1. In the one admission decision, the model stops admitting the old peer, rotates the credential and gives the claim to the new peer. A successful result carries `effects.replaced`, the old peer id (at most one). It is host-internal: `encodeJoinResult` copies only the seat and the credential, so no peer id reaches a player.
 2. The new peer gets the normal admission path: `join-result` with its new credential, `session-state`, then the snapshot and asset senders, which send it the current publication.
-3. The old peer is closed through the usual removal path, `disconnect`. It leaves both senders and the ping limiter, and its link is closed **at once and quietly**. No `session-ended` is sent: being replaced by your own reconnect is not a removal, so there is no fake kick, reset or end reason. Its page currently shows "Connection to the host was lost."; 7A.2 turns that into reconnecting.
+3. The old peer is closed through the usual removal path, `disconnect`. It leaves both senders and the ping limiter, and its link is closed **at once and quietly**. No `session-ended` is sent: being replaced by your own reconnect is not a removal, so there is no fake kick, reset or end reason. Its page (7A.2, §6.9) tries to reconnect with the credential it holds, which the takeover spent: the host answers `invalid-credential`, and the page stops on "Your previous seat can no longer be restored." with its record cleared.
 4. This happens before waiting peers are sent the new admission state, so the old link is never treated as a waiting peer.
 
 **Old-transport safety:**
@@ -985,6 +985,72 @@ The foundation for ordinary mobile reconnect. It replaces the Milestone 5 reclai
   - DM actions after a takeover;
   - lock and password.
 - `tests/e2e/live-share-admission.spec.js`: the takeover on real peers over WebRTC.
+
+### 6.9 Player recovery store and automatic rejoin (Milestone 7A.2, 2026-12-05)
+
+The player page now takes its seat back by itself after a page reload or a lost connection, using 7A.1's reclaim. **Only while the DM's Live Share page stays open:** today's relay destroys the room when the host's socket leaves (no grace, no resume token), so host refresh is 7B/7C. Milestone 7 is not complete.
+
+**Before 7A.2** the page kept no credential. A reload showed the join form with the player's own seat "taken" (reserved for a reconnect that couldn't come) until the DM reset it. A lost connection showed "Connection to the host was lost." and ended.
+
+**The record** (`js/modules/live-share/seat-recovery-store.js`):
+- `sessionStorage` only, key `dmtoolbox.liveShare.seat.v1:<roomId>`, value `{"v":1,"seatId":"s3","credential":"<43 base64url>","savedAt":<ms>}`. Never localStorage, IndexedDB, BroadcastChannel or a cookie: a seat credential is a temporary capability of one session, not a login. It dies with the tab. A browser that restores or duplicates a tab may copy it; that is best effort, not promised.
+- One record at a time: saving removes every other key under the prefix, and nothing else in `sessionStorage`.
+- Strict parse: exactly the four fields, `v` 1, a well-formed seat id and credential (admission.js's own checks), a finite non-negative `savedAt`, at most 512 characters. Anything else is removed and treated as no record. Only `seatId` and `credential` are ever used; nothing read back reaches the page's text. The record never expires locally: the host decides.
+- Written only from the host's accepted `join-result` (its seat id and credential), never from the form's choice, the password or an optimistic state. A reclaim's rotated credential replaces the old one before the page shows the player as joined again.
+- Storage that throws never breaks the page: a failed read is "no record" (the normal join form); a failed write after a join keeps the player joined (a later loss or reload can't reconnect; `recovery.saveFailed` counts it); a failed removal leaves the page in an in-memory terminal mode, so nothing in that page reconnects. `storageErrors` counts failures.
+
+**When the record is cleared** (definitive): Leave (before `leave` is sent); every `session-ended` reason (`ended`, `kicked`, `seat-reset`, `seat-disabled`, `left`); a rejoin refused as definitive (below); the relay saying the room has no host (`no-host`) or the host left (`host-left`) during a reconnect. **Never** for a transient failure: a WebRTC, ICE or relay drop, `room-full`, a timeout, the browser being offline, or running out of retry time. A page being unloaded (`pagehide`, a reload) is not a leave: no `leave` is sent and the record stays.
+
+**A protocol version mismatch** during a reconnect stops it for good in that page (in-memory terminal mode) and shows the usual message, "Reload this page and try again." The record is kept: the host still honors the credential, and a reload with a matching build reclaims the seat.
+
+**The reconnect** (`player-recovery.js`, `reconnect-scheduler.js`; the page owns transports and the screen):
+- **Reload:** a valid record for this room → the page starts in `reconnecting` ("Reconnecting to your seat…"), never showing the join form first.
+- **Lost connection** (only while admitted, and only with a record): the last map stays on screen marked "Disconnected — showing the last map received (revision N)", pings are cleared, the page shows `reconnecting` ("Connection lost. Reconnecting…").
+- **Each attempt** is a fresh transport: relay socket, peer connection and data channel, with a generation number. Opening one retires the previous one first. The old peer may still look connected to the host; 7A.1 takes it over.
+- **Two stale-work guards, with different jobs:**
+  - The page's **transport generation** decides whether a continuation or callback may create a relay socket or peer link, install it as the page's current one, or change the screen. It is the only guard on one real path: `openTransport()` awaits the TURN credentials before anything else, so an attempt retired during that await (by its 25 s deadline) resumes later on its own, before any transport callback exists for the controller to check. Without the generation check it would open a second relay socket and replace the current attempt's. Proven by a deterministic browser test (the page's fake clock fires the deadline; the TURN requests are held until the test answers them) that fails when the check is removed.
+  - The controller's **attempt token** decides recovery: whether a `rejoin-request` is sent, whether a `join-result` is acted on (credential saved, seat restored, record cleared), and whether a failure is counted and retried. A token that isn't the running attempt's does nothing.
+- **Exactly one `rejoin-request` per attempt**, sent only after that attempt's connection has received the host's `admission-state` (proof a current host session answered), however many admission states arrive. Never a `join-request` as well; no password.
+- **Success** (accepted `join-result`): the rotated credential is saved, retries stop, the page goes through `joined-loading` / `connected`. The player's pan and zoom are kept. Pings are not replayed.
+- **Every refusal and relay close is classified by an explicit table**, not prose:
+
+| Rejoin refusal | Kind | Why |
+| --- | --- | --- |
+| `invalid-credential` | definitive: seat not restored | rotated (another tab or device won), kicked, reset, disabled, left, another session. No hint which. |
+| `malformed-request`, `unknown-seat`, `seat-disabled`, `room-locked`, `bad-password`, any unknown reason | definitive: seat not restored | the host can't or won't restore this record; never loop on it. (A reclaim is allowed while locked and needs no password, so the last two only come from a different host.) |
+| `session-ended` | definitive: ended | |
+| `throttled` | transient | too many requests from this connection; a later connection may pass. |
+| `already-admitted` | transient | impossible from a fresh connection; a new one (new peer id) is the deterministic way out. |
+| `seat-unavailable` | transient | only a host older than 7A.1, while it still sees the old connection; that frees up. |
+
+| Relay close during an attempt | Kind |
+| --- | --- |
+| `host-left` | definitive: ended |
+| `no-host` | definitive: the session isn't running. Today's relay has no room without a host. **7B refines this** for opt-in recovery rooms. |
+| `room-full` | transient. The replaced connection can still hold one of the relay's 8 player places while the new one starts (7A.1). Relay capacity is unchanged. |
+| anything else, or a network failure without a code | transient |
+
+- **Seat not restored** (definitive refusal): the record is cleared, retries stop, and the page shows the normal join form on the same connection with "Your previous seat can no longer be restored." An empty password field, if one is required.
+- **The retry schedule:** 0.5 s, 1 s, 2 s, 4 s, 8 s, 15 s, then 15 s steady, each ±20 % jitter (`Math.random`; injectable for tests). One attempt at a time. Each attempt has a 25 s deadline (`ATTEMPT_TIMEOUT_MS`: PeerLink's own 20 s connection timeout bounds ICE and the data channel; this covers the whole attempt, admission included). After 120 s of retrying while the page is visible the next failure ends the cycle: `reconnect-failed`, "Couldn't reconnect. Check your connection and try again.", with **Try again** (a fresh budget, at once). The record is kept: running out of time isn't proof the credential is bad, and a reload tries again.
+- **Hidden page:** no attempt is scheduled while `document.hidden` (an attempt already running may finish); hidden time doesn't count against the budget. Shown again, an attempt starts at once and the backoff starts over.
+- **`online`:** while reconnecting, an attempt now (unless one is running or the page is hidden); after giving up, a fresh cycle. Never treated as proof the relay is reachable. `offline` changes nothing.
+- **Leave while reconnecting:** the record goes, the scheduler stops, the running attempt is dead; nothing later reconnects.
+- The `online` and `visibilitychange` listeners are registered once per page; each transport's listeners die with it.
+
+**Two tabs holding the same record** (a duplicated tab): no cross-tab lock. Host authority and rotation decide. The first valid reclaim wins and rotates; the other tab's link is closed (7A.1), it tries its spent credential once, gets `invalid-credential`, clears its record and stops on the join form. No ping-pong.
+
+**Not in 7A.2 (7A.3):** resetting the player's snapshot revision floor and the asset cache's transfer state on a new admission. A same-page reconnect to an unchanged host converges today because the host's revisions keep increasing, and the "not live" mark clears when a snapshot of the revision already shown arrives. Convergence after a host refresh is not claimed.
+
+**Diagnostics** (`recovery` in the player's troubleshooting details): mode, `reconnectAttempts`, `reconnectSucceeded`, `reconnectFailed`, `automaticRejoinSent`, `saveFailed`, `recoveryRecordPresent`, `storageErrors`, the scheduler's state and counts. Never a credential, seat id, room id or storage contents; no history.
+
+**Tests:**
+- `tests/unit/live-share-seat-recovery-store.test.js`: save, load, replace, one record, unrelated keys untouched, every malformed shape, storage throwing on read, write and remove, no secrets in stats.
+- `tests/unit/live-share-reconnect-scheduler.test.js` (manual clock): the delays and jitter bounds, one attempt at a time, stale tokens, hidden pause and wake, the visible budget, restart, cancel.
+- `tests/unit/live-share-player-recovery.test.js`: one rejoin per attempt, rotation, every refusal and close in the tables, the attempt deadline, stale attempts, version mismatch, terminal with failing storage, save failure, Try again and `online`, hidden.
+- `tests/e2e/live-share-reconnect.spec.js` (real peers): an attempt retired while its TURN request is in flight (fake clock, held request: it opens nothing when the request answers late, and the next attempt reconnects); a dropped link (last map kept and marked, one rejoin, two peer connections in all, updates and a ping to every player afterwards); the mobile case (the host still sees the old link: a takeover); Leave, including one that never reaches the host; Leave while reconnecting; kick, reset, disable and End; a lost removal message; two tabs with one record; hidden and `online`; the host page closing; an unknown record; storage that throws.
+- `tests/e2e/live-share-join-flow.spec.js`: reload reclaims the seat with a new credential and never shows the join form.
+- `tests/e2e/live-share-admission.spec.js`: the 7A.1 takeover's old page now ends on "can no longer be restored".
+- **Not tested in a browser:** `room-full` during a reconnect. Filling all 8 relay places with an old link still holding one isn't deterministic in the harness; the classification is unit-tested.
 
 ## 7. Assets when the Battle Map isn't the WebRTC owner
 

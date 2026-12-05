@@ -68,7 +68,11 @@
     <section id="ls-player" class="mb-3 d-none" data-testid="player" data-state="connecting">
       <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-3">
         <p class="mb-0" role="status" aria-live="polite"><span class="text-body-secondary">Connection:</span> <span id="ls-player-status" data-testid="player-status">Connecting to the host…</span></p>
-        <button id="ls-leave" type="button" class="btn btn-sm btn-outline-danger" data-testid="leave-session">Leave Session</button>
+        <div class="d-flex gap-2">
+          <!-- Milestone 7A.2: shown only when the automatic reconnect gave up (state reconnect-failed) -->
+          <button id="ls-retry" type="button" class="btn btn-sm btn-primary d-none" data-testid="reconnect-retry">Try again</button>
+          <button id="ls-leave" type="button" class="btn btn-sm btn-outline-danger" data-testid="leave-session">Leave Session</button>
+        </div>
       </div>
 
       <!-- Joining: shown once the host has sent its room state -->
