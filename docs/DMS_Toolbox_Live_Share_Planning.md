@@ -104,7 +104,7 @@ No Live Share behavior changed.
 - **One per browser profile:** an exclusive Web Lock (`js/modules/live-share/session-host-lock.js`). A second tab says Live Share is already running and starts nothing; it takes over if the owner closes. Without Web Locks the page cannot host.
 - **Outcome B's scheduling change:** `SnapshotSender.sendNow()` sends a published change from the event when the throttle allows, rather than waiting for a timer a hidden tab may delay. Nothing calls it in production until 5A.3.
 - **No surface publishes to it yet** (5A.3). Players connect with the existing player page and wire format but see no map.
-- **Unchanged:** the Battle Map prototype host (`battlemap.html?liveshare=1`) keeps its own room until 5A.4. Closing or reloading the session page ends its room (recovery is Milestone 7).
+- **Unchanged:** the Battle Map prototype host (`battlemap.html?liveshare=1`) keeps its own room until 5A.4. Closing or reloading the session page ends its room (recovery is Milestone 7). *(Superseded in 7C.2: a reload of the session page is recoverable within the relay's grace; only End ends the session at once.)*
 
 **Milestone 5A.3, the surface ↔ session host boundary (implemented 2026-10-03, released in 2.3.33; exercised only by a test publisher):** details in [live-share-session-host-architecture.md](live-share-session-host-architecture.md) §6.1.
 - **The boundary:**
@@ -136,7 +136,7 @@ No Live Share behavior changed.
 - **The admission model:** the host-authoritative room model, in the session page's memory only.
   - seats with stable ids and derived states;
   - the password (exact, 1–128 characters) and the room lock;
-  - 256-bit random seat-session credentials, scoped to one seat and one session. In Milestone 5 a credential reclaims only a disconnected seat (a still-connected one answers `seat-unavailable`), and every successful reclaim rotates it. Taking over a live seat is left to Milestone 7's reconnect design;
+  - 256-bit random seat-session credentials, scoped to one seat and one session. In Milestone 5 a credential reclaims only a disconnected seat (a still-connected one answers `seat-unavailable`), and every successful reclaim rotates it. Taking over a live seat is left to Milestone 7's reconnect design *(done in 7A.1: a valid current credential replaces a connected transport)*;
   - per-peer and room-wide admission throttling;
   - one synchronous admission decision;
   - a sanitized admission state.
@@ -165,7 +165,7 @@ No Live Share behavior changed.
   - Removal and ending messages are reason-specific; a lost connection is "Connection to the host was lost."
   - A host speaking another protocol version gets a "different version" message.
 - **No seats yet:** the player waits, connected, until the DM adds one (no default seats).
-- **Leave vs reload:** Leave Session releases the seat. Closing or reloading the page doesn't: the seat stays reserved and the player is told to ask the DM to reset it. No reconnect yet (Milestone 7).
+- **Leave vs reload:** Leave Session releases the seat. Closing or reloading the page doesn't: the seat stays reserved and the player is told to ask the DM to reset it. No reconnect yet (Milestone 7). *(Superseded in 7A.2: a reload or lost connection reclaims the seat automatically.)*
 - **Diagnostics demoted** to a collapsed troubleshooting section; raw connection errors are no longer the main text.
 - **Host controls unchanged** (5C polishes them).
 - **Milestone 5B is complete** (5B.1-5B.3).
@@ -427,7 +427,7 @@ Player A  ◀─────────── DM host page ──────�
 - **One host page.** An `RTCPeerConnection` belongs to the page that created it and cannot be passed to another tab or a worker; this was checked in Chromium and Firefox. So exactly one page, the **session host**, owns the room and all player connections.
 - **Surfaces publish through it.** The Battle Map and the future Initiative Tracker never touch WebRTC.
 - **Closing a surface doesn't end the room:** its last publication stays with the host.
-- **Closing the session host ends the session,** until Milestone 7's host-refresh recovery.
+- **Closing the session host ends the session,** until Milestone 7's host-refresh recovery. *(7C.2: closing, reloading or leaving it is now a recoverable absence for the relay's grace; End is the only immediate end.)*
 - **History:** in Milestones 0–4 the Battle Map page was the host itself (`js/battlemap-live-share.js`).
 - **Full decision, options and lifecycle:** [live-share-session-host-architecture.md](live-share-session-host-architecture.md).
 
@@ -640,7 +640,7 @@ When the DM selects **End Session**:
 - Closing or reloading a surface page (Battle Map, Initiative Tracker) does not end the room.
   - Its last publication stays with the host, and players keep seeing it.
   - Nothing new from it arrives until it reopens.
-- Recovering from a session host reload is Milestone 7 (§18).
+- Recovering from a session host reload is Milestone 7 (§18). *(Done in 7C.2.)*
 
 The relay also expires rooms on its own (§20), so a DM who closes the browser without ending the session does not leave a room behind.
 
@@ -1033,7 +1033,7 @@ Three different things are called "revision". No single counter controls all of 
 - **Who assigns revisions from Milestone 5.** The surface's own counters restart at 1 when its page loads. The session host therefore assigns the revisions players see: per surface, increasing only when the committed content changes (compared by value).
   - A Battle Map reload with an unchanged map is not a new revision.
   - The background revision is kept monotonic within the session in the same way.
-- **Room/session revision (future; none exists today)** — if host-refresh resumption (Milestone 7) needs players to tell a reloaded host page's revisions from the previous page's, that will be a separate session identifier or epoch paired with the revisions above, not a reuse of either counter.
+- **Room/session revision (future; none exists today)** — if host-refresh resumption (Milestone 7) needs players to tell a reloaded host page's revisions from the previous page's, that will be a separate session identifier or epoch paired with the revisions above, not a reuse of either counter. *(7A.3/7C.2: not needed. A player lowers its revision floor on each new admission, so a recovered host restarting at revision 1 is accepted; no epoch was added.)*
 
 The structured Battle Map state is small (a table's worth of tokens and measurements), so whole snapshots are expected to be cheap. Incremental updates should be introduced only if profiling demonstrates a real need.
 
@@ -1233,9 +1233,9 @@ Session host refresh (Milestone 7):
   - room registration and a host-resume secret;
   - seats, lock state and the password verifier;
   - issued seat credential verifiers;
-  - the active surface instance of each type.
+  - ~~the active surface instance of each type.~~ *(Superseded in 7C.2: not stored. Surfaces still open learn the session runs again and offer their saved state; a closed one must be reopened. The record holds only the room id, resume token, grace, `savedAt` and the verifier-only admission state.)*
 - Nothing from the session is kept in long-lived storage.
-- **The relay** keeps the room registered for a short host grace period; this is new relay behavior, since today a departing host ends the room at once. If the host does not return within that period, the room ends.
+- **The relay** keeps the room registered for a short host grace period (7B: 60 s, opt-in per host, with a 15-minute tombstone). If the host does not return within that period, the room ends.
 - **Rebuilt rather than stored:**
   - player connections: players reconnect with their credentials;
   - publications and assets: open surfaces offer them again.
@@ -1839,6 +1839,29 @@ Progress (Milestone 7 is in progress, not complete):
   - If `sessionStorage` can't be written, the session runs and the page says refresh recovery is unavailable; a reload then ends it as before.
   - Several reloads in a row work (token and credentials rotate each time). No publication, asset, revision, peer id, raw credential or password is stored. No relay or protocol change, no session epoch. ADR §6.13.
 - **7C.2 is complete, and with it 7C (host refresh).** Every listed Milestone 7 item now has an implementation: player reconnect (7A), relay grace and resume (7B), host refresh (7C), resync (7A.3, surface republication), stale credentials (7A.1/7C.1), clean teardown (explicit End). Milestone 7 is not marked complete until a final hardening pass (real devices and networks against the exit criterion) is done.
+- **7D (2026-12-05): recovery hardening.** A new real-peer spec attacks 7A–7C together, each test aimed at one invariant (ADR §6.14). The areas:
+  - repeated player and host recoveries, with counts of sockets, peer links, listeners and timers;
+  - failure races, and the grace deadline both ways;
+  - an unreachable relay, for the DM page and for a player;
+  - End racing a reload, a crash with no `pagehide`, a queued second tab;
+  - stale credentials and tokens after several rotations;
+  - storage that fails mid-session or right after a resume;
+  - password, lock and seat changes across reloads;
+  - privacy across republication, a large map image, pings and leaks after End.
+
+  It also checked the specs against 11 deliberate code breaks (8 caught; the other 3 are blocked by another check) and ran the recovery specs on the Cloudflare runtime (workerd).
+
+  **Two pre-existing Firefox defects were found and fixed,** each with a test that fails without its fix:
+  - A Firefox player stayed on "connected" when the DM's page went away: `PeerLink.close()` threw on a closed connection.
+  - Leaving the DM's page in Firefox ended the session: Firefox closes the page's sockets with 1001 before `pagehide`.
+
+  No relay or protocol change.
+- **Milestone 7 is not complete.** Its exit, "common mobile/browser disconnects recover without restarting the room", holds in Chromium on both relay runtimes. It has not been shown on:
+  - real mobile devices and networks (none were available);
+  - Safari (Safari hidden-host manual validation remains unavailable);
+  - Firefox end to end: players in Playwright's Firefox here take too long to connect for the specs. The two Firefox recovery paths themselves were checked directly.
+
+  Those checks remain before Milestone 7 can close.
 
 ## Milestone 8 — Production Networking Hardening
 
@@ -2076,7 +2099,7 @@ Intentionally unresolved until the relevant milestone:
 - **Payload and asset size limits** — maximum ~~map image,~~ background composite, custom token image and message sizes (Milestones 3 and 8). The structured-message limit is already 240 KB (Milestone 2). The background and token-image limits were set in Milestone 3: 16 MiB per background, and 512 px and 1 MiB per token image. Remaining work is relay- and host-side abuse limits (Milestone 8).
 - ~~**Seat-session credential generation**~~ — decided in 5B.1: 32 bytes from Web Crypto `getRandomValues`, base64url (43 characters), no dependency (ADR §6.3).
 - ~~**Share-state seam mechanism**~~ — decided in Milestone 1: change detection by value. The seam recomputes the allowlisted projection at three existing funnels (each rendered frame, `setDirty()`, `save()`) and signals only when the player-visible content differs, instead of adding a notifier call to each of the ~40 mutation sites. *Changed in 2.3.27: the seam's source is the Battle Map's published (saved) state, and it is checked when a save is published.*
-- **Host grace period and room lifetime** — durations for host-refresh recovery and room expiry (Milestone 7). From Milestone 5 the "host" is the session host page.
+- ~~**Host grace period and room lifetime**~~ — decided in 7B: a 60 s host grace for opted-in recovery rooms, then expiry (players get 4408); an ended or expired room leaves a 15-minute tombstone so its id can't be reused.
 - ~~**Who owns the Live Share session across Toolbox pages**~~ — decided on 2026-10-02 ([live-share-session-host-architecture.md](live-share-session-host-architecture.md)):
   - a dedicated, visible session host page owns the room, the connections, admission and the session's lifetime;
   - the Battle Map and the Initiative Tracker are surface publishers over same-origin messaging.
@@ -2089,7 +2112,7 @@ Intentionally unresolved until the relevant milestone:
   - **Safari still needs its manual check** (ADR §9).
 - ~~**Session host page name and URL, and the product player page** — Milestone 5A/5C.~~ The session host page is `live-share.html` (5A.2). The player page stays `liveshare-dev.html` through Milestone 5 (decided in 5C): renaming it changes only the join link's path, so the public names of both pages are set together with Live Share's entry in the site navigation, at the experimental release (Milestone 9).
 - **Duplicate surface tabs** — recommended: the most recent registration is the active publisher, plus an explicit "publish from this tab" (Milestone 5A).
-- **Persisting a closed surface's publication across a session host refresh** — default no (Milestone 7).
+- ~~**Persisting a closed surface's publication across a session host refresh**~~ — decided in 7C.2: no. A Battle Map closed before the reload must be reopened.
 - **What players see when the Initiative Tracker page is closed** — decided with the tracker's design (§27).
 
 ---

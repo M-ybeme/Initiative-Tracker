@@ -1282,6 +1282,36 @@ Failures:
 - `live-share-host-recovery.spec.js` on real peers: the central reload with three players and the Battle Map; two more reloads with token and credential rotation, mixed seats, `nextSeat`, kick/reset/disable and a stale credential; password and lock; a closed Battle Map; a player reload and a new player during the grace; a second Live Share tab, and a stale marker; End after a recovery; `sessionStorage` that throws; corrupt records; expiry on a shortened-grace relay;
 - `live-share-session-host.spec.js` and the 7B boundary test (`live-share-signaling-recovery.test.js`) now expect the recovery-capable host.
 
+### 6.14 Recovery hardening and Milestone 7 exit validation (Milestone 7D, 2026-12-05)
+
+7D hardened 7A–7C together, on real peers. No new architecture, no relay or protocol change.
+
+**Hardening spec** (`live-share-recovery-hardening.spec.js`, 25 tests). Each test targets one invariant that the feature specs touch only once:
+- **Repeated recoveries.** One player through six recoveries in one tab (four lost links, two reloads), and three host reloads with two players and the Battle Map. Each time: the same seat, a new credential and the old one dead at the host (verifier), one relay socket, one peer connection, no growth in `online`/`offline`/`visibilitychange` listeners or pending timers, the map current and pings working. One `rejoin-request` per player per reload, one republication, no repeated background transfer, a new resume token each time, and every earlier token refused (4403).
+- **Races.** A host reload against a player's lost link, in both orders: one reclaim, no second retry loop. Three players across two grace periods: one stays, one reloads, one is new and receives nothing before it joins.
+- **Deadline and network.** On a short-grace relay, back with time to spare, back near the deadline, and after it (refused, with the player told). A host page reloading while the relay is unreachable: bounded retries inside the grace, then the same room, or a terminal failure once the grace has passed, never a new room. A player offline: bounded attempts, the record kept, then a reclaim when back online.
+- **End and ownership.** End racing a reload: End wins, and nothing resumes. An owner crash without `pagehide`: no marker, and the waiting tab owns but recovers and registers nothing. A queued second tab across three owner reloads never owns, registers or reads the record.
+- **Stale state.** A duplicated player tab and stale credentials after several rotations: the first reclaim wins, the loser stops with its record cleared, no back-and-forth.
+- **Storage.** Host storage failing mid-session, or right after a resume rotated the token: the old record is removed, the page says recovery is unavailable, and a reload ends the session. Player storage failing; malformed, wrong-version and other-room player records; an expired host record or one with an impossible next seat.
+- **Admission churn.** Password, lock and seat changes across reloads.
+- **Privacy and assets.** Saved versus draft, hidden token and fog pixels across republication and reconnects. A large background with a reload during the transfer.
+- **Pings and leaks.** No ping replayed and none reaching a kicked or waiting player. After End: no relay socket, peer connection, object URL or retry timer left.
+
+**Code breaks.** 11 deliberate breaks were run against this spec, with every file restored byte-for-byte afterwards. Eight were caught: no rotation at the host, an unsaved rotated token, a retry loop while the host is away, a marker left after a resume, a stale tab looping, unbounded resume retries, a stale record kept after a failed save, and pings reaching peers that haven't joined. Three were not, and each is blocked by another check: the old peer link left open on reconnect (PeerLink closes itself when its channel closes or fails), End not stopping the `pagehide` save (`isLive()` is false after End), and pings broadcast to peers that haven't joined (the send gate `maySend` refuses them).
+
+**Defects found and fixed (both in Firefox, both pre-existing):**
+1. **`PeerLink.close()` threw in Firefox.** `diagnostics()` read `pc.remoteDescription` after `pc.close()`. Firefox throws `InvalidStateError` for that read on a closed connection; Chromium doesn't. So `close()` threw before emitting `close`, and a player never left "connected" when the DM's page went away (`hostWentAway` threw before `recovery.hostAway()`). Fix: keep the last value known. Firefox-like cases in `live-share-peer-link.test.js` fail without it.
+2. **Leaving the DM's page in Firefox ended the session.** Firefox closes a leaving page's WebSockets with 1001 "going away" after `beforeunload` and *before* `pagehide`. The page took that close for a lost relay and ended the session, which deleted the record; only a plain reload escaped. Fix: neither relay ever sends 1001, so on a 1001 close of a live, recoverable session the page does nothing and lets `pagehide` leave the room to the relay's grace. Were the page to stay after all, the session is lost once the grace has run out. `HostSession`'s `closed` now carries the close code. A spec that replays Firefox's order in Chromium fails without the fix, and in Firefox, leaving by URL, Back, another site or a blank page and coming back now resumes the same room.
+
+**Other browsers and runtimes:**
+- **Chromium:** the full suites.
+- **Cloudflare runtime (`wrangler dev`, workerd):** the hardening, host-recovery and reconnect specs (46 tests) passed against it, except the short-grace tests, which start their own Node relay.
+- **Firefox (Playwright's build):** after the fixes, the hardening, host-recovery and reconnect specs still mostly fail here. The players need roughly 8 to 20+ seconds to connect, past the specs' 20 s waits. That is connection setup in this environment, not recovery: with time to connect, DM recovery and player host-away were checked directly.
+- **WebKit on Windows** has no WebRTC (§5A.1), and **Safari hidden-host manual validation remains unavailable**.
+- **No real mobile devices or real network changes were tested.**
+
+**Milestone 7's exit is therefore not claimed.** "Common mobile/browser disconnects recover without restarting the room" holds in Chromium and on both relay runtimes. It still needs real mobile devices (a phone sleeping, switching networks, backgrounding), Safari, and a Firefox run without the slow connection setup.
+
 ## 7. Assets when the Battle Map isn't the WebRTC owner
 
 - **What's sent to the host:** only player-safe output, the same bytes players get today.

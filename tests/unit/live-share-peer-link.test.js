@@ -475,3 +475,67 @@ describe('PeerLink sending and backpressure (Milestone 2)', () => {
     expect(link.bufferedAmount()).toBe(0);
   });
 });
+
+// Milestone 7D (found in Firefox): on a closed RTCPeerConnection, Firefox's `remoteDescription` getter
+// throws InvalidStateError ("Peer connection is closed"); Chromium returns the last value. close() reads
+// the diagnostics after pc.close(), so the throw escaped close() before its 'close' event: a player whose
+// host page went away never showed "reconnecting", and a lost link was never noticed.
+class FirefoxLikePC extends FakePC {
+  get remoteDescription() {
+    if (this.connectionState === 'closed') throw new DOMException('Peer connection is closed', 'InvalidStateError');
+    return this._remote;
+  }
+  set remoteDescription(d) {
+    this._remote = d;
+  }
+  close() {
+    this.connectionState = 'closed';
+  }
+}
+
+describe('PeerLink on a browser whose closed connection throws (Firefox)', () => {
+  const firefoxLink = (role) => {
+    const link = new PeerLink({ role, sendSignal: () => {}, connectTimeoutMs: 5000, RTCPeerConnectionImpl: FirefoxLikePC });
+    return { link, pc: FakePC.last };
+  };
+
+  it('close() does not throw and still emits close; the diagnostics keep the last known description state', async () => {
+    const { link } = firefoxLink('player');
+    await link.start();
+    await link.handleSignal({ kind: 'description', description: { type: 'offer', sdp: 'v=0 offer' } });
+    expect(link.diagnostics().remoteDescriptionSet).toBe(true);
+    const events = [];
+    link.on('diagnostics', () => events.push('diagnostics'));
+    link.on('close', () => events.push('close'));
+    expect(() => link.close()).not.toThrow();
+    expect(events).toEqual(['diagnostics', 'close']);
+    expect(link.diagnostics().remoteDescriptionSet).toBe(true);
+    expect(link.diagnostics().connectionState).toBe('closed');
+  });
+
+  it('a failure closes the link and emits failed then close, without throwing', async () => {
+    vi.useFakeTimers();
+    try {
+      const { link } = firefoxLink('host');
+      await link.start();
+      const events = [];
+      link.on('failed', (f) => events.push(`failed:${f.kind}`));
+      link.on('close', () => events.push('close'));
+      expect(() => vi.advanceTimersByTime(5000)).not.toThrow();
+      expect(events).toEqual(['failed:signaling', 'close']);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('the data channel closing after the connection does not throw either', async () => {
+    const { link, pc } = firefoxLink('host');
+    await link.start();
+    pc.channel.open();
+    const closes = [];
+    link.on('close', () => closes.push(1));
+    pc.close();
+    expect(() => pc.channel.onclose()).not.toThrow();
+    expect(closes).toEqual([1]);
+  });
+});

@@ -104,9 +104,9 @@ export class HostSession {
       const entry = this.peers.get(from);
       if (entry && entry.link) entry.link.handleSignal(data);
     });
-    signaling.on('closed', ({ error }) => {
+    signaling.on('closed', ({ error, code }) => {
       if (error) for (const peerId of [...this.peers.keys()]) this.dropPeer(peerId);
-      this.emit('closed', { error });
+      this.emit('closed', { error, code });
     });
     signaling.connect();
   }

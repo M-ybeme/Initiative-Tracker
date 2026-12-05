@@ -317,6 +317,11 @@ export class PeerLink {
 
   diagnostics() {
     const pc = this.pc;
+    // Firefox throws InvalidStateError for `remoteDescription` once the connection is closed (Chromium
+    // returns the last value), and close() reads the diagnostics after pc.close(): keep the last known.
+    try {
+      this.remoteDescriptionSet = !!pc.remoteDescription;
+    } catch {}
     return {
       role: this.role,
       stage: this.stage,
@@ -332,7 +337,7 @@ export class PeerLink {
       usingTurnRelay: this.candidateTypes.local === 'relay' || this.candidateTypes.remote === 'relay',
       turnConfigured: this.turnConfigured,
       turnTransport: this.candidateTypes.relayProtocol,
-      remoteDescriptionSet: !!pc.remoteDescription,
+      remoteDescriptionSet: !!this.remoteDescriptionSet,
       candidates: {
         ...this.candidates,
         localTypes: { ...this.candidates.localTypes },

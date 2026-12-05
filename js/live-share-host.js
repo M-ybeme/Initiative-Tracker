@@ -66,6 +66,8 @@ const linkOptions = {
 };
 // The Battle Map tab this page opens or focuses (Open Battle Map).
 const BATTLE_MAP_WINDOW = 'dmtoolbox-battlemap';
+// A WebSocket close code only the browser sends here: "going away", the page is being left (7D).
+const PAGE_LEAVING_CLOSE_CODE = 1001;
 
 // States, counts and revisions only: no room id or link, no password, no seat names, no IP
 // addresses, no content.
@@ -915,19 +917,35 @@ function wireSession(hostSession, sessionPlayers, { onReady, onFailedEarly }) {
     renderCounts();
     renderDiagnostics();
   });
-  hostSession.on('closed', ({ error }) => {
-    // A relay error while an ended session waits for its players changes nothing: it is already over.
-    if (!error || ending || session !== hostSession) return;
+  // A live room lost: terminal here (the relay connection is gone); nothing is left to recover.
+  const lose = (error) => {
+    if (ending || session !== hostSession || players !== sessionPlayers || sessionPlayers.ended) return;
     diag.signalingError = error;
     setProblem(`Signaling failure: ${error.message}`);
-    if (!opened) return onFailedEarly(error);
-    // A live room lost: terminal here (the relay connection is gone); nothing is left to recover.
     recovery.unavailable();
     sessionPlayers.end();
     reportSession(); // the session is over: every publication is cleared
     peers.clear();
     setHostState('lost');
     renderDiagnostics();
+  };
+  hostSession.on('closed', ({ error, code }) => {
+    // A relay error while an ended session waits for its players changes nothing: it is already over.
+    if (!error || ending || session !== hostSession) return;
+    if (!opened) {
+      diag.signalingError = error;
+      setProblem(`Signaling failure: ${error.message}`);
+      return onFailedEarly(error);
+    }
+    // 7D: Firefox closes a page's WebSockets with 1001 ("going away") as soon as it navigates away,
+    // before pagehide; Chromium doesn't. The relays never send 1001. So this page is leaving: nothing is
+    // torn down here, and pagehide saves the record and leaves the room to the relay's grace, as in
+    // other browsers. Were the page somehow to stay, the room is lost once that grace has run out.
+    if (code === PAGE_LEAVING_CLOSE_CODE && hostState === 'live' && recovery.available && hostSession.graceMs) {
+      setTimeout(() => lose(error), hostSession.graceMs);
+      return;
+    }
+    lose(error);
   });
 }
 
