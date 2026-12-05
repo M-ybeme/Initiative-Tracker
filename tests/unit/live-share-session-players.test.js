@@ -93,7 +93,7 @@ function setup(options = {}) {
     getAsset: (id) => (asset && id === asset.assetId ? asset : null),
     hasAsset: (id) => !!asset && id === asset.assetId,
     onChange: () => (changes += 1),
-    admission: createAdmissionModel({ now: time.now }),
+    admission: createAdmissionModel({ now: time.now, passwordIterations: 10000 }),
     setTimer: time.setTimer,
     clearTimer: time.clearTimer,
     now: time.now,
@@ -113,9 +113,9 @@ const gameplayOf = (link) => link.types().filter((t) => GAMEPLAY.includes(t));
 beforeEach(() => setup());
 
 describe('session players: a new connection is unadmitted', () => {
-  it('is sent only the sanitized admission state, even with a committed map and assets', () => {
+  it('is sent only the sanitized admission state, even with a committed map and assets', async () => {
     const a = players.createSeat('Aria');
-    players.setPassword('pw');
+    await players.setPassword('pw');
     const link = connect('p1');
     expect(link.sent).toEqual([{ v: 1, type: 'admission-state', locked: false, passwordRequired: true, seats: [{ id: a, name: 'Aria', available: true }] }]);
     players.committed(); // a new publication while it waits
@@ -125,7 +125,7 @@ describe('session players: a new connection is unadmitted', () => {
     expect(players.counts()).toEqual({ links: 1, admitted: 0, waiting: 1, closing: 0 });
   });
 
-  it('may not request assets, and learns nothing about them by trying', () => {
+  it('may not request assets, and learns nothing about them by trying', async () => {
     players.createSeat('A');
     const link = connect('p1');
     link.receive({ v: 1, type: 'asset-request', assetIds: [ASSET_ID, OTHER_ID] });
@@ -134,7 +134,7 @@ describe('session players: a new connection is unadmitted', () => {
     expect(players.diagnostics()).toMatchObject({ messagesRefused: 1, lastRefused: 'asset-request while unadmitted', sendsBlocked: 0 });
   });
 
-  it('drops v0, malformed, unknown, wrong-direction and oversized messages without answering', () => {
+  it('drops v0, malformed, unknown, wrong-direction and oversized messages without answering', async () => {
     players.createSeat('A');
     const link = connect('p1');
     const junk = [
@@ -153,7 +153,7 @@ describe('session players: a new connection is unadmitted', () => {
     expect(players.diagnostics().lastProtocolError).not.toContain('x'.repeat(10));
   });
 
-  it('a binary message from a player is a protocol error, never acted on', () => {
+  it('a binary message from a player is a protocol error, never acted on', async () => {
     players.createSeat('A');
     const link = connect('p1');
     link.receiveRaw(new Uint8Array([1, 2, 3]).buffer);
@@ -163,10 +163,11 @@ describe('session players: a new connection is unadmitted', () => {
 });
 
 describe('session players: joining', () => {
-  it('a valid join is answered with its own credential, then the current map; assets follow on request', () => {
+  it('a valid join is answered with its own credential, then the current map; assets follow on request', async () => {
     const a = players.createSeat('Aria');
     const link = connect('p1');
     link.receive(join(a));
+    await players.idle();
     expect(link.types()).toEqual(['admission-state', 'join-result', 'session-state', 'surface-snapshot']);
     expect(link.last('session-state')).toEqual({ v: 1, type: 'session-state', surfaces: [{ surface: 'battle-map', available: true }] });
     const result = link.last('join-result');
@@ -179,21 +180,24 @@ describe('session players: joining', () => {
     expect(players.peerState('p1')).toBe('admitted');
   });
 
-  it('only committed assets are served: an unknown id is aborted unavailable, after admission only', () => {
+  it('only committed assets are served: an unknown id is aborted unavailable, after admission only', async () => {
     const a = players.createSeat('A');
     const link = connect('p1');
     link.receive(join(a));
+    await players.idle();
     link.receive({ v: 1, type: 'asset-request', assetIds: [OTHER_ID] });
     expect(link.last('asset-abort')).toEqual({ v: 1, type: 'asset-abort', assetId: OTHER_ID, reason: 'unavailable' });
   });
 
-  it('two peers asking for the same seat: exactly one wins; the loser stays unadmitted, sees no map and may pick another seat', () => {
+  it('two peers asking for the same seat: exactly one wins; the loser stays unadmitted, sees no map and may pick another seat', async () => {
     const a = players.createSeat('A');
     const b = players.createSeat('B');
     const l1 = connect('p1');
     const l2 = connect('p2');
     l1.receive(join(a));
+    await players.idle();
     l2.receive(join(a));
+    await players.idle();
     expect(l1.last('join-result').accepted).toBe(true);
     expect(l2.last('join-result')).toEqual({ v: 1, type: 'join-result', accepted: false, reason: 'seat-unavailable' });
     expect(gameplayOf(l2)).toEqual([]);
@@ -204,71 +208,85 @@ describe('session players: joining', () => {
       { id: b, name: 'B', available: true },
     ]);
     l2.receive(join(b));
+    await players.idle();
     expect(l2.last('join-result').accepted).toBe(true);
     expect(gameplayOf(l2)).toEqual(['session-state', 'surface-snapshot']);
     expect(l1.last('join-result').credential).not.toBe(l2.last('join-result').credential);
   });
 
-  it('a wrong password claims nothing and sends no map; repeated failures are throttled', () => {
+  it('a wrong password claims nothing and sends no map; repeated failures are throttled', async () => {
     const a = players.createSeat('A');
-    players.setPassword('right');
+    await players.setPassword('right');
     const link = connect('p1');
     link.receive(join(a, 'wrong'));
+    await players.idle();
     expect(link.last('join-result')).toMatchObject({ accepted: false, reason: 'bad-password' });
     expect(players.seats()[0].state).toBe('available');
     for (let i = 0; i < 4; i++) link.receive(join(a, `wrong${i}`));
+    await players.idle();
     link.receive(join(a, 'right'));
+    await players.idle();
     expect(link.last('join-result')).toMatchObject({ accepted: false, reason: 'throttled' });
     expect(gameplayOf(link)).toEqual([]);
     // Another peer with the right password is not held back by this one.
     const other = connect('p2');
     other.receive(join(a, 'right'));
+    await players.idle();
     expect(other.last('join-result').accepted).toBe(true);
   });
 
-  it('a locked room refuses new claims even with the right password; admitted players stay; unlock admits', () => {
+  it('a locked room refuses new claims even with the right password; admitted players stay; unlock admits', async () => {
     const a = players.createSeat('A');
     const b = players.createSeat('B');
-    players.setPassword('pw');
+    await players.setPassword('pw');
     const inside = connect('p1');
     inside.receive(join(a, 'pw'));
+    await players.idle();
     const waiting = connect('p2');
     players.setLocked(true);
     expect(waiting.last('admission-state').locked).toBe(true); // told at once
     waiting.receive(join(b, 'pw'));
+    await players.idle();
     expect(waiting.last('join-result')).toMatchObject({ accepted: false, reason: 'room-locked' });
     expect(inside.closed).toBe(false);
     expect(players.peerState('p1')).toBe('admitted');
     players.setLocked(false);
     waiting.receive(join(b, 'pw'));
+    await players.idle();
     expect(waiting.last('join-result').accepted).toBe(true);
   });
 
-  it('a password change affects new joins only and is never sent', () => {
+  it('a password change affects new joins only and is never sent', async () => {
     const a = players.createSeat('A');
     const b = players.createSeat('B');
     const inside = connect('p1');
     inside.receive(join(a));
+    await players.idle();
     const waiting = connect('p2');
-    players.setPassword('secret');
+    await players.setPassword('secret');
     expect(waiting.last('admission-state').passwordRequired).toBe(true);
     expect(players.peerState('p1')).toBe('admitted');
     waiting.receive(join(b));
+    await players.idle();
     expect(waiting.last('join-result')).toMatchObject({ accepted: false, reason: 'bad-password' });
-    players.setPassword(null);
+    await players.setPassword(null);
     waiting.receive(join(b));
+    await players.idle();
     expect(waiting.last('join-result').accepted).toBe(true);
     expect(JSON.stringify([...inside.sent, ...waiting.sent])).not.toContain('secret');
   });
 
-  it('an admitted player cannot join again, claim another seat or send host messages', () => {
+  it('an admitted player cannot join again, claim another seat or send host messages', async () => {
     const a = players.createSeat('A');
     const b = players.createSeat('B');
     const link = connect('p1');
     link.receive(join(a));
+    await players.idle();
     const before = link.sent.length;
     link.receive(join(b));
+    await players.idle();
     link.receive(rejoin(b, 'A'.repeat(43)));
+    await players.idle();
     link.receive({ v: 1, type: 'session-ended', reason: 'kicked' });
     link.receive({ v: 1, type: 'admission-state', locked: false, passwordRequired: false, seats: [] });
     expect(link.sent.length).toBe(before);
@@ -277,13 +295,14 @@ describe('session players: joining', () => {
 });
 
 describe('session players: publication delivery', () => {
-  it('an admitted player is told no map is shared yet, then that one is, once the DM shares it (waiting players are not)', () => {
+  it('an admitted player is told no map is shared yet, then that one is, once the DM shares it (waiting players are not)', async () => {
     const a = players.createSeat('A');
     const committedSnapshot = snapshot;
     snapshot = null; // nothing published yet
     const link = connect('p1');
     const waiting = connect('p2');
     link.receive(join(a));
+    await players.idle();
     expect(link.last('session-state').surfaces).toEqual([{ surface: 'battle-map', available: false }]);
     expect(link.types()).toEqual(['admission-state', 'join-result', 'session-state']);
     snapshot = committedSnapshot;
@@ -297,13 +316,14 @@ describe('session players: publication delivery', () => {
     expect(waiting.types()).toEqual(['admission-state', 'admission-state']);
   });
 
-  it('a commit reaches every admitted player and no waiting one; a late joiner gets the current map', () => {
+  it('a commit reaches every admitted player and no waiting one; a late joiner gets the current map', async () => {
     const seats = ['A', 'B', 'C'].map((n) => players.createSeat(n));
     const links = ['p1', 'p2', 'p3'].map((id, i) => {
       const l = connect(id);
       l.receive(join(seats[i]));
       return l;
     });
+    await players.idle();
     const waiting = connect('p4');
     snapshot = { ...snapshot, revision: 4 };
     time.advance(200);
@@ -312,15 +332,18 @@ describe('session players: publication delivery', () => {
     expect(gameplayOf(waiting)).toEqual([]);
     const d = players.createSeat('D');
     waiting.receive(join(d));
+    await players.idle();
     expect(waiting.last('surface-snapshot').revision).toBe(4);
   });
 
-  it("one slow player's backpressure holds back nobody else", () => {
+  it("one slow player's backpressure holds back nobody else", async () => {
     const [a, b] = ['A', 'B'].map((n) => players.createSeat(n));
     const slow = connect('p1');
     const fast = connect('p2');
     slow.receive(join(a));
+    await players.idle();
     fast.receive(join(b));
+    await players.idle();
     slow.buffered = 10 * 1024 * 1024;
     snapshot = { ...snapshot, revision: 9 };
     time.advance(200);
@@ -331,18 +354,19 @@ describe('session players: publication delivery', () => {
 });
 
 describe('session players: leaving, disconnecting and DM actions', () => {
-  function three() {
+  async function three() {
     const seats = ['A', 'B', 'C'].map((n) => players.createSeat(n));
     const links = ['pa', 'pb', 'pc'].map((id, i) => {
       const l = connect(id);
       l.receive(join(seats[i]));
       return l;
     });
+    await players.idle();
     return { seats, links };
   }
 
-  it('an unexpected disconnect leaves the seat claimed-disconnected; others carry on; nobody new can claim it', () => {
-    const { seats, links } = three();
+  it('an unexpected disconnect leaves the seat claimed-disconnected; others carry on; nobody new can claim it', async () => {
+    const { seats, links } = await three();
     const credential = links[0].last('join-result').credential;
     players.detach('pa');
     expect(players.seats()[0]).toMatchObject({ state: 'claimed-disconnected', peerId: null });
@@ -354,22 +378,25 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     expect(links[0].last('surface-snapshot').revision).toBe(3);
     const newcomer = connect('px');
     newcomer.receive(join(seats[0]));
+    await players.idle();
     expect(newcomer.last('join-result')).toMatchObject({ accepted: false, reason: 'seat-unavailable' });
     // The credential still reclaims it (protocol level; automatic reconnect is Milestone 7), rotated.
     const back = connect('pa2');
     back.receive(rejoin(seats[0], credential));
+    await players.idle();
     expect(back.last('join-result')).toMatchObject({ accepted: true, seat: { id: seats[0] } });
     expect(back.last('join-result').credential).not.toBe(credential);
     expect(back.last('surface-snapshot').revision).toBe(5);
   });
 
   // Milestone 7A.1 (the full cases: live-share-seat-takeover.test.js).
-  it('a valid reclaim of a seat whose player still looks connected takes it over: the old link is closed quietly', () => {
-    const { seats, links } = three();
+  it('a valid reclaim of a seat whose player still looks connected takes it over: the old link is closed quietly', async () => {
+    const { seats, links } = await three();
     const credential = links[0].last('join-result').credential;
     const before = links[0].sent.length;
     const back = connect('px');
     back.receive(rejoin(seats[0], credential));
+    await players.idle();
     expect(back.last('join-result')).toMatchObject({ accepted: true, seat: { id: seats[0] } });
     expect(back.last('surface-snapshot').revision).toBe(3);
     expect(links[0].closed).toBe(true);
@@ -381,15 +408,17 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     // A wrong credential still takes nothing over.
     const thief = connect('py');
     thief.receive(rejoin(seats[1], credential));
+    await players.idle();
     expect(thief.last('join-result')).toMatchObject({ accepted: false, reason: 'invalid-credential' });
     expect(links[1].closed).toBe(false);
     expect(gameplayOf(thief)).toEqual([]);
   });
 
-  it("leave releases the seat, ends that player's session and frees the seat for others", () => {
-    const { links } = three();
+  it("leave releases the seat, ends that player's session and frees the seat for others", async () => {
+    const { links } = await three();
     const waiting = connect('pw');
     links[1].receive({ v: 1, type: 'leave' });
+    await players.idle();
     expect(links[1].last('session-ended')).toEqual({ v: 1, type: 'session-ended', reason: 'left' });
     expect(players.seats()[1].state).toBe('available');
     expect(waiting.last('admission-state').seats[1].available).toBe(true);
@@ -398,8 +427,8 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     expect(links[0].closed || links[2].closed).toBe(false);
   });
 
-  it('kick: only that player is told, dropped from the senders and closed; others are unaffected', () => {
-    const { seats, links } = three();
+  it('kick: only that player is told, dropped from the senders and closed; others are unaffected', async () => {
+    const { seats, links } = await three();
     const waiting = connect('pw');
     const credential = links[1].last('join-result').credential;
     players.kickSeat(seats[1]);
@@ -411,6 +440,7 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     // Messages from the kicked peer while it closes are ignored.
     links[1].receive({ v: 1, type: 'asset-request', assetIds: [ASSET_ID] });
     links[1].receive(join(seats[1]));
+    await players.idle();
     snapshot = { ...snapshot, revision: 6 };
     time.advance(200);
     players.committed();
@@ -424,11 +454,12 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     // Its credential is dead.
     const back = connect('pb2');
     back.receive(rejoin(seats[1], credential));
+    await players.idle();
     expect(back.last('join-result')).toMatchObject({ accepted: false, reason: 'invalid-credential' });
   });
 
-  it('reset and disable remove the player with their own reason; a disabled seat is not offered', () => {
-    const { seats, links } = three();
+  it('reset and disable remove the player with their own reason; a disabled seat is not offered', async () => {
+    const { seats, links } = await three();
     players.resetSeat(seats[0]);
     players.disableSeat(seats[2]);
     expect(links[0].last('session-ended').reason).toBe('seat-reset');
@@ -438,8 +469,8 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     expect(players.peerState('pb')).toBe('admitted');
   });
 
-  it('a rename changes the label only; the player stays', () => {
-    const { seats, links } = three();
+  it('a rename changes the label only; the player stays', async () => {
+    const { seats, links } = await three();
     const waiting = connect('pw');
     players.renameSeat(seats[0], 'Aria');
     expect(waiting.last('admission-state').seats[0].name).toBe('Aria');
@@ -447,8 +478,8 @@ describe('session players: leaving, disconnecting and DM actions', () => {
     expect(players.peerState('pa')).toBe('admitted');
   });
 
-  it('session end tells every open link, admitted or not, and the model forgets everything', () => {
-    const { seats, links } = three();
+  it('session end tells every open link, admitted or not, and the model forgets everything', async () => {
+    const { seats, links } = await three();
     const waiting = connect('pw');
     players.end();
     for (const l of [...links, waiting]) expect(l.last('session-ended')).toEqual({ v: 1, type: 'session-ended', reason: 'ended' });
@@ -462,16 +493,17 @@ describe('session players: leaving, disconnecting and DM actions', () => {
 });
 
 describe('session players: bounds and policy', () => {
-  it('the send gate holds on its own: a peer the senders still serve, but the model no longer admits, is sent nothing', () => {
+  it('the send gate holds on its own: a peer the senders still serve, but the model no longer admits, is sent nothing', async () => {
     // Make the two layers disagree: the model stops admitting p1 (as a future model path might, without
     // reporting a disconnect), while the senders still hold p1 as a recipient.
-    const real = createAdmissionModel({ now: time.now });
+    const real = createAdmissionModel({ now: time.now, passwordIterations: 10000 });
     let revoked = false;
     const admission = { ...real, admittedSeat: (id) => (revoked && id === 'p1' ? null : real.admittedSeat(id)) };
     setup({ admission });
     const a = players.createSeat('A');
     const link = connect('p1');
     link.receive(join(a));
+    await players.idle();
     expect(link.last('surface-snapshot').revision).toBe(3);
     revoked = true;
     const sent = link.sent.length;
@@ -484,11 +516,11 @@ describe('session players: bounds and policy', () => {
     expect(link.sent.filter((m) => m.type === 'surface-snapshot').map((m) => m.revision)).toEqual([3]);
   });
 
-  it('the send gate holds on its own for an asset transfer already under way', () => {
+  it('the send gate holds on its own for an asset transfer already under way', async () => {
     // A 3-chunk asset; the transfer starts while p1 is admitted and pauses on backpressure after its
     // metadata. Then only the model stops admitting p1: the asset sender still holds p1 and its
     // transfer, and resumes it when the channel drains.
-    const real = createAdmissionModel({ now: time.now });
+    const real = createAdmissionModel({ now: time.now, passwordIterations: 10000 });
     let revoked = false;
     const admission = { ...real, admittedSeat: (id) => (revoked && id === 'p1' ? null : real.admittedSeat(id)) };
     setup({ admission });
@@ -496,6 +528,7 @@ describe('session players: bounds and policy', () => {
     const a = players.createSeat('A');
     const link = connect('p1');
     link.receive(join(a));
+    await players.idle();
     link.buffered = 1024 * 1024; // the channel is busy: the transfer waits after its metadata
     link.receive({ v: 1, type: 'asset-request', assetIds: [ASSET_ID] });
     expect(link.types().slice(-1)).toEqual(['asset-meta']);
@@ -507,7 +540,7 @@ describe('session players: bounds and policy', () => {
     expect(players.diagnostics()).toMatchObject({ assets: { peers: 1, activeTransfers: 1 }, sendsBlocked: 1 });
   });
 
-  it('the senders know exactly the admitted peers, so the gate never has to refuse a send', () => {
+  it('the senders know exactly the admitted peers, so the gate never has to refuse a send', async () => {
     const [a, b] = ['A', 'B'].map((n) => players.createSeat(n));
     const senders = () => {
       const d = players.diagnostics();
@@ -518,12 +551,14 @@ describe('session players: bounds and policy', () => {
     connect('p3');
     expect(senders()).toEqual([0, 0]);
     l1.receive(join(a));
+    await players.idle();
     expect(senders()).toEqual([1, 1]);
     players.committed();
     players.kickSeat(a);
     expect(senders()).toEqual([0, 0]);
     const l4 = connect('p4');
     l4.receive(join(b));
+    await players.idle();
     snapshot = { ...snapshot, revision: 8 };
     time.advance(200);
     players.committed();
@@ -531,7 +566,7 @@ describe('session players: bounds and policy', () => {
     expect(players.diagnostics().sendsBlocked).toBe(0);
   });
 
-  it("keeps at most MAX_PLAYER_LINKS links, the relay's room size", () => {
+  it("keeps at most MAX_PLAYER_LINKS links, the relay's room size", async () => {
     expect(MAX_PLAYER_LINKS).toBe(RELAY_LIMITS.maxPeersPerRoom);
     for (let i = 0; i < MAX_PLAYER_LINKS; i++) connect(`p${i}`);
     const extra = fakeLink();
@@ -540,17 +575,18 @@ describe('session players: bounds and policy', () => {
     expect(players.attach('p0', fakeLink())).toBe(false); // the same id twice
   });
 
-  it('drops a flood of messages beyond the per-peer inbound limit unread', () => {
+  it('drops a flood of messages beyond the per-peer inbound limit unread', async () => {
     const link = connect('p1');
     for (let i = 0; i < INBOUND_LIMIT.limit + 50; i++) link.receive('junk');
     expect(players.diagnostics()).toMatchObject({ protocolErrors: INBOUND_LIMIT.limit, messagesDropped: 50 });
   });
 
-  it('never puts a credential or the password in diagnostics', () => {
+  it('never puts a credential or the password in diagnostics', async () => {
     const a = players.createSeat('A');
-    players.setPassword('hunter2');
+    await players.setPassword('hunter2');
     const link = connect('p1');
     link.receive(join(a, 'hunter2'));
+    await players.idle();
     const text = JSON.stringify(players.diagnostics()) + JSON.stringify(players.seats());
     expect(text).not.toContain(link.last('join-result').credential);
     expect(text).not.toContain('hunter2');

@@ -449,7 +449,7 @@ Milestone 5B is built in three reviewable stages:
 
 **The model** (one per session, in the session page's memory only; nothing persisted, host refresh is Milestone 7):
 - **Seats:**
-  - A seat is `{ id, name, enabled, claim }`; `claim` is `{ peerId, credential, connected }` or null.
+  - A seat is `{ id, name, enabled, claim }`; `claim` is `{ peerId, credential, connected }` or null. **Since 7C.1 (§6.12)** the claim holds the credential's verifier, `{ peerId, verifier, connected }`, never the credential.
   - Seat ids (`s1`, `s2`…) are stable and not secret; they are never authentication.
   - Names are 1–40 characters. At most 32 seats: a generous table, and a bound on memory and on the admission-state message.
   - **States**, derived, not stored:
@@ -1167,6 +1167,51 @@ Every refusal (wrong, old or foreign token, unknown, legacy, ended or expired ro
 
 **Tests:** `live-share-relay-recovery.test.js` (room logic, A–T, races, restore), `live-share-relay-worker.test.js` (the Durable Object with fake storage and eviction), `live-share-relay-recovery.test.js` in `tests/integration` (real WebSockets: the Node relay with a shortened grace, SignalingClient and HostSession), `live-share-signaling-recovery.test.js` (client primitives and a source check that the production pages don't opt in), and the session-host spec's 7B boundary test (the production host's relay URL and frames, and a close ending the room with no `host-away`).
 
+### 6.12 Admission export/restore and credential/password verifiers (Milestone 7C.1, 2026-12-05)
+
+7C.1 makes the session host's admission state (admission.js) exportable and restorable, so 7C.2 can keep it across a host page refresh. **7C.1 stores nothing and recovers nothing:** no `sessionStorage`, `localStorage` or IndexedDB, no `pagehide` change, no relay resume orchestration, no product UI. Closing or reloading the Live Share tab still ends the session, as before. No relay file and no protocol-v1 message changed: the player still sends its plaintext password inside the encrypted data channel, and the host checks it locally.
+
+**Credential verifier** (`credential-verifier.js`). A seat credential is still 32 random bytes, base64url (43 characters), issued on every claim and reclaim. The host keeps only `SHA-256(credential text)`, 64 lowercase hex characters (WebCrypto). With 256 bits of entropy there is nothing to guess, so no salt or slow KDF. The raw credential exists only in the decision that issues it and in the `join-result` that carries it to the player. A presented credential is hashed and compared without an early exit. **The live model stores verifiers only** (option A): rotation is `generate B → verifier(B) → claim keeps verifier(B) → B sent to the player`, and `verifier(A)` is replaced at once. 7A.1 single-winner takeover is unchanged.
+
+**Password verifier** (`password-verifier.js`). PBKDF2-HMAC-SHA-256, 600 000 iterations, a fresh 16-byte random salt on every Set or Change, 32-byte output, stored as `{ salt, iterations, hash }` (base64url). The derived bytes are the password's UTF-16LE code units, not UTF-8: TextEncoder maps every lone surrogate to U+FFFD, which would make different passwords equal. So the comparison stays exact, with no trim and no normalization, 1–128 code units. The plaintext is not kept after Set. Change replaces the verifier entirely; Remove clears it. A stored verifier must have exactly these three keys, a 22-character salt, a 43-character hash and 10 000–5 000 000 iterations. Tests inject 10 000; production is 600 000. Measured in Chromium 143 on a desktop: 100 000 iterations ≈ 10 ms, 600 000 ≈ 58 ms per derivation; one SHA-256 of a credential ≈ 0.003 ms. A join with a password costs the DM's machine one derivation; a reclaim costs none.
+
+**Async edge, synchronous decision.** WebCrypto is asynchronous; the decision is not:
+- `prepareAdmission(peerId, request, { attempt })` is async and makes no decision. It issues the next credential and its verifier, hashes a presented credential (rejoin), and, for a join while a password is set, runs PBKDF2 against the current verifier. The result is tagged with the password's **generation**, a counter bumped on every change. A peer or room already throttled derives nothing.
+- `decideAdmission(peerId, request, proof)` is the one synchronous decision, in the original order (throttles, session, kind, room limit, **lock now**, password, seat now, already admitted). If a password is set and the proof's check is for another generation (changed, or set after the check began), it returns `{ retry: true }` and counts nothing. After 3 tries it refuses `bad-password` without counting a guess. A password removed meanwhile just isn't checked. A request is counted once (`peerRequests` on attempt 0); a wrong password counts once toward the peer and room failure limits, exactly as before.
+- `requestAdmission` runs both until decided; `setPassword` is async (null applies at once; the last call wins) and `credentialValid` is async (tests only).
+
+**Per-peer ordering** (session-players.js). A join-request or rejoin-request goes on that peer's own promise queue. So does every later message from the peer (leave, ping, asset request) while one is pending, so the channel's order holds: request B never overtakes request A, and a leave never overtakes a join. At most `ADMISSION_QUEUE_LIMIT` (8) wait; more are dropped unread (`admissionQueueFull`). With nothing pending, messages are handled at once as before. There is no global queue: one peer's PBKDF2 holds back nobody else. After every await the peer must still be the same open, not-closing link of a session that hasn't ended. If not, the request is dropped undecided (`admissionAbandoned`): no claim, no `join-result`, no sender membership, even if a new link reuses the transport id. `idle()` resolves when every queue is empty (tests). The host page awaits `setPassword`: the editor closes once the verifier is in place, a second Save meanwhile is ignored, and a failure shows "That didn't work. Try again." with the old password still in place.
+
+**Recovery record** (`exportRecoveryState()`). Plain, JSON-safe and detached (mutating it changes nothing live); `null` once the session has ended:
+
+```
+{ v: 1, nextSeat, locked,
+  passwordVerifier: null | { salt, iterations, hash },
+  seats: [ { id, name, enabled, claim: null | { credentialVerifier } } ] }
+```
+
+Never a peer id, a connection state, a raw credential, the plaintext password, links, sender membership, throttles or counts.
+
+**Restore** (`createAdmissionModel({ recoveryState })`): the whole record or an exception (`invalid recovery state: <fixed reason>`), never a partial model. `parseRecoveryState()` checks:
+- exact keys at every level and version 1;
+- `nextSeat` an integer from 1 to 1 000 000, greater than every seat number;
+- at most 32 seats, with valid unique ids and names of 1–40 characters;
+- booleans for `enabled` and `locked`;
+- a claim of exactly `{ credentialVerifier }` with 64 lowercase hex characters, and no claim on a disabled seat;
+- the password verifier as above.
+
+Every restored claim is `{ peerId: null, verifier, connected: false }`, so claimed-disconnected: reserved, refused to new joins (`seat-unavailable`), reclaimable by its player's credential (no password, even while locked), and rotated on reclaim as usual. Kick, reset, disable and leave behave exactly as before; nothing in the model is recovery-specific after the restore. `nextSeat` is kept as stored, so no old id is reissued.
+
+**Tests:**
+- `live-share-credential-verifier.test.js` and `live-share-password-verifier.test.js`;
+- `live-share-admission-recovery.test.js`: A–K; the central proof: join A → export → restore → reclaim A → B, A dead → takeover B → C, stale detach harmless; kick/reset/disable/leave after a restore; the record follows every change;
+- `live-share-admission-async.test.js`: real WebCrypto with PBKDF2 held and released in any order. It covers ordering, other peers, disconnect, session end, password change, set, removal and churn, lock and seat changes, the exact throttle counts, the queue limit, and a session-players export → end → restore seam;
+- an e2e Change/Remove password test.
+
+Ten mutations, each caught and restored byte for byte, are listed in the 7C.1 report.
+
+**Still for 7C.2:** storing the record in the host tab's `sessionStorage`, opting the host into relay recovery (§6.11) and resuming, and the refresh UX. 7C is not complete.
+
 ## 7. Assets when the Battle Map isn't the WebRTC owner
 
 - **What's sent to the host:** only player-safe output, the same bytes players get today.
@@ -1371,7 +1416,7 @@ Refreshing the session host is the only refresh that threatens the room; a surfa
 | State | Where it comes from after a host reload |
 |---|---|
 | Room id and a host-resume secret | Host tab `sessionStorage`. The relay needs a **host grace period and resume** (generic, no game state); today a host leaving ends the room at once |
-| Seats, lock, password verifier, issued credential verifiers, active surface instance per type | Host tab `sessionStorage` (ephemeral and tab-scoped; never `localStorage`) |
+| Seats, lock, password verifier, issued credential verifiers, active surface instance per type | Host tab `sessionStorage` (ephemeral and tab-scoped; never `localStorage`). **7C.1:** the admission part exists as `exportRecoveryState()` / `createAdmissionModel({ recoveryState })` (§6.12); 7C.2 stores it |
 | Player connections | Rebuilt: players reconnect through the relay and present their seat credentials (the §18 player flow) |
 | Current publications and assets | Rebuilt from open surfaces: the host broadcasts `host-hello`, surfaces offer again, and only missing assets move |
 | A publication whose surface is closed during the refresh | **Not recoverable in V1:** that surface shows "not available" until it reopens. Persisting publications in IndexedDB is an open decision, not in Milestone 5 or 7 by default |

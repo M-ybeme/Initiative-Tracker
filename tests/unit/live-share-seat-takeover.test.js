@@ -108,7 +108,7 @@ function setup() {
     getSnapshot: () => snapshot,
     getAsset: (id) => (id === ASSET_ID ? asset : null),
     hasAsset: (id) => id === ASSET_ID,
-    admission: createAdmissionModel({ now: time.now }),
+    admission: createAdmissionModel({ now: time.now, passwordIterations: 10000 }),
     setTimer: time.setTimer,
     clearTimer: time.clearTimer,
     now: time.now,
@@ -126,15 +126,17 @@ let other;
 let old; // p1's link: the "stale" transport, still open on the host
 let credentialA;
 let bystander; // p9 holds another seat throughout
-beforeEach(() => {
+beforeEach(async () => {
   setup();
   seat = players.createSeat('Aria');
   other = players.createSeat('Bram');
   old = connect('p1');
   old.receive(join(seat));
+  await players.idle();
   credentialA = old.last('join-result').credential;
   bystander = connect('p9');
   bystander.receive(join(other));
+  await players.idle();
   expect(players.seats().map((s) => [s.state, s.peerId])).toEqual([
     ['claimed', 'p1'],
     ['claimed', 'p9'],
@@ -142,9 +144,10 @@ beforeEach(() => {
 });
 
 describe('7A.1 seat takeover: the new transport gets the seat', () => {
-  it('the reclaim succeeds over a still-connected claim: rotated credential, normal admission, current map and assets', () => {
+  it('the reclaim succeeds over a still-connected claim: rotated credential, normal admission, current map and assets', async () => {
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     const result = fresh.last('join-result');
     expect(result).toEqual({ v: 1, type: 'join-result', accepted: true, seat: { id: seat, name: 'Aria' }, credential: expect.stringMatching(CREDENTIAL_PATTERN) });
     expect(result.credential).not.toBe(credentialA);
@@ -164,9 +167,10 @@ describe('7A.1 seat takeover: the new transport gets the seat', () => {
     expect(players.diagnostics()).toMatchObject({ replaced: 1, sendsBlocked: 0 });
   });
 
-  it('the player wire carries no transport identity: join-result has exactly its usual fields, and no peer id appears anywhere', () => {
+  it('the player wire carries no transport identity: join-result has exactly its usual fields, and no peer id appears anywhere', async () => {
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(Object.keys(fresh.last('join-result')).sort()).toEqual(['accepted', 'credential', 'seat', 'type', 'v']);
     expect(Object.keys(fresh.last('join-result').seat).sort()).toEqual(['id', 'name']);
     for (const link of [fresh, old, bystander]) {
@@ -176,10 +180,11 @@ describe('7A.1 seat takeover: the new transport gets the seat', () => {
 });
 
 describe('7A.1 seat takeover: the old transport', () => {
-  it('is closed at once and quietly: no session-ended (being replaced is not a removal), no further game state', () => {
+  it('is closed at once and quietly: no session-ended (being replaced is not a removal), no further game state', async () => {
     const before = old.sent.length;
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(old.closed).toBe(true);
     expect(old.sent.slice(before)).toEqual([]); // nothing at all, session-ended included
     expect(players.peerState('p1')).toBe('unadmitted'); // still registered until its link reports the close
@@ -192,9 +197,10 @@ describe('7A.1 seat takeover: the old transport', () => {
     expect(players.diagnostics().sendsBlocked).toBe(0);
   });
 
-  it("its later close (detach) changes nothing for the new owner: seat, credential, senders, pings", () => {
+  it("its later close (detach) changes nothing for the new owner: seat, credential, senders, pings", async () => {
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     const credentialB = fresh.last('join-result').credential;
     players.detach('p1'); // the old link's close callback, arriving late
     time.advance(CLOSE_GRACE_MS * 5);
@@ -210,12 +216,14 @@ describe('7A.1 seat takeover: the old transport', () => {
     // B is still the seat's only credential: it reclaims (and A doesn't).
     const third = connect('p3');
     third.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(third.last('join-result')).toEqual({ v: 1, type: 'join-result', accepted: false, reason: 'invalid-credential' });
     third.receive(rejoin(seat, credentialB));
+    await players.idle();
     expect(third.last('join-result')).toMatchObject({ accepted: true, seat: { id: seat } });
   });
 
-  it("a link whose close reports synchronously (PeerLink emits 'close' inside close(), and the host page then detaches) is handled re-entrantly", () => {
+  it("a link whose close reports synchronously (PeerLink emits 'close' inside close(), and the host page then detaches) is handled re-entrantly", async () => {
     // live-share-host.js: link.on('close', () => sessionPlayers.detach(peerId)).
     old.close = function () {
       this.closed = true;
@@ -223,6 +231,7 @@ describe('7A.1 seat takeover: the old transport', () => {
     };
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(old.closed).toBe(true);
     expect(players.peerState('p1')).toBeNull();
     expect(players.peerState('p2')).toBe('admitted');
@@ -235,11 +244,13 @@ describe('7A.1 seat takeover: the old transport', () => {
     expect(fresh.last('surface-snapshot').revision).toBe(4);
   });
 
-  it('a stale old credential presented afterwards (by the old transport or anyone) is invalid-credential; the new claim is untouched', () => {
+  it('a stale old credential presented afterwards (by the old transport or anyone) is invalid-credential; the new claim is untouched', async () => {
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     const late = connect('p3');
     late.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(late.last('join-result')).toEqual({ v: 1, type: 'join-result', accepted: false, reason: 'invalid-credential' });
     expect(gameplayOf(late)).toEqual([]);
     expect(players.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p2' });
@@ -248,11 +259,13 @@ describe('7A.1 seat takeover: the old transport', () => {
 });
 
 describe('7A.1 seat takeover: concurrent reclaims', () => {
-  it('two new transports presenting the same credential: exactly one wins; the loser is invalid-credential and sees no map', () => {
+  it('two new transports presenting the same credential: exactly one wins; the loser is invalid-credential and sees no map', async () => {
     const p2 = connect('p2');
     const p3 = connect('p3');
     p2.receive(rejoin(seat, credentialA));
+    await players.idle();
     p3.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(p2.last('join-result')).toMatchObject({ accepted: true });
     expect(p3.last('join-result')).toEqual({ v: 1, type: 'join-result', accepted: false, reason: 'invalid-credential' });
     expect(gameplayOf(p3)).toEqual([]);
@@ -264,7 +277,7 @@ describe('7A.1 seat takeover: concurrent reclaims', () => {
 });
 
 describe('7A.1 seat takeover: the handoff race (authorization follows the model, not the transport)', () => {
-  it("messages from the old transport after the model moved the seat, before its link is closed, are refused; nothing is sent to it", () => {
+  it("messages from the old transport after the model moved the seat, before its link is closed, are refused; nothing is sent to it", async () => {
     const fresh = connect('p2');
     const before = old.sent.length;
     // Run "between" the model's decision and the host's cleanup of the old transport: the moment the
@@ -284,6 +297,7 @@ describe('7A.1 seat takeover: the handoff race (authorization follows the model,
       players.committed();
     };
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(raced).toBe(true);
     const d = players.diagnostics();
     expect(d.pings).toEqual({ accepted: 0, limited: 0, refused: 0 }); // the ping never reached the ping handler
@@ -300,14 +314,17 @@ describe('7A.1 seat takeover: the handoff race (authorization follows the model,
     expect(fresh.types()).toContain('chunk');
   });
 
-  it('once the takeover is done, the old transport can neither ping, request assets nor leave the new owner\'s seat', () => {
+  it('once the takeover is done, the old transport can neither ping, request assets nor leave the new owner\'s seat', async () => {
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     const before = old.sent.length;
     old.receive(ping());
     old.receive(assetRequest());
     old.receive({ v: 1, type: 'leave' });
+    await players.idle();
     old.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(old.sent.slice(before)).toEqual([]);
     expect(players.seats()[0]).toMatchObject({ state: 'claimed', peerId: 'p2' });
     expect(players.diagnostics().pings.accepted).toBe(0);
@@ -322,9 +339,10 @@ describe('7A.1 seat takeover: DM actions reach the new owner', () => {
     ['resetSeat', 'seat-reset', 'available'],
     ['disableSeat', 'seat-disabled', 'disabled'],
   ]) {
-    it(`${op} after a takeover removes the new owner (${reason}); the old transport's stale callbacks change nothing`, () => {
+    it(`${op} after a takeover removes the new owner (${reason}); the old transport's stale callbacks change nothing`, async () => {
       const fresh = connect('p2');
       fresh.receive(rejoin(seat, credentialA));
+      await players.idle();
       const credentialB = fresh.last('join-result').credential;
       const oldBefore = old.sent.length;
       players[op](seat);
@@ -343,15 +361,18 @@ describe('7A.1 seat takeover: DM actions reach the new owner', () => {
       ]) {
         const l = connect(id);
         l.receive(rejoin(seat, c));
+        await players.idle();
         expect(l.last('join-result'), `${op} ${id}`).toMatchObject({ accepted: false, reason: 'invalid-credential' });
       }
     });
   }
 
-  it("the new owner's own leave releases the seat; the old transport's late close doesn't bring anything back", () => {
+  it("the new owner's own leave releases the seat; the old transport's late close doesn't bring anything back", async () => {
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     fresh.receive({ v: 1, type: 'leave' });
+    await players.idle();
     expect(fresh.last('session-ended')).toEqual({ v: 1, type: 'session-ended', reason: 'left' });
     players.detach('p1');
     expect(players.seats()[0]).toMatchObject({ state: 'available', peerId: null });
@@ -359,11 +380,12 @@ describe('7A.1 seat takeover: DM actions reach the new owner', () => {
 });
 
 describe('7A.1 seat takeover: lock and password', () => {
-  it('works while the room is locked and password-protected; the valid credential needs neither', () => {
-    players.setPassword('secret');
+  it('works while the room is locked and password-protected; the valid credential needs neither', async () => {
+    await players.setPassword('secret');
     players.setLocked(true);
     const fresh = connect('p2');
     fresh.receive(rejoin(seat, credentialA));
+    await players.idle();
     expect(fresh.last('join-result')).toMatchObject({ accepted: true, seat: { id: seat } });
     expect(old.closed).toBe(true);
   });

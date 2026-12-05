@@ -2,13 +2,15 @@
  * Live Share Milestone 5B.1: the session host's room and admission model (planning doc §7-§9, §22).
  *
  * One model per Live Share session, held in the session host page's memory only: nothing is
- * persisted (host-refresh recovery is Milestone 7). The host is authoritative: every claim is decided
- * here, synchronously, one at a time, so two requests can never both win a seat. A WebRTC connection
+ * persisted here (host-refresh recovery is Milestone 7C; 7C.1 adds exportRecoveryState() and a strict
+ * restore, below). The host is authoritative: every claim is decided here, synchronously, one at a
+ * time, so two requests can never both win a seat. A WebRTC connection
  * is not authorization: a peer is admitted only by requestAdmission(). 5B.2 wires this into real peers;
  * until then nothing in the product uses it.
  *
  * Seats. Each seat has a stable internal id (not a secret, never authentication), a display name and
- * an enabled flag, and at most one claim: { peerId, credential, connected }. Every seat is in exactly
+ * an enabled flag, and at most one claim: { peerId, verifier, connected } (7C.1: the credential's
+ * verifier, never the credential itself; peerId is null for a claim restored from a recovery record). Every seat is in exactly
  * one of these states, derived from those fields (seatState()):
  *   'available'               enabled, no claim
  *   'claimed'                 claimed, its player connected (claim.connected)
@@ -23,11 +25,26 @@
  * this seat. Not derived from anything: not the seat id or name, not the password, not a counter or
  * time. Valid only while that seat's claim holds it; kick, reset, disable and session end invalidate
  * it, every successful reclaim replaces it, and another session (another model) never knows it. Never
- * in diagnostics or admission state.
+ * in diagnostics or admission state. Milestone 7C.1: the model keeps only its verifier, SHA-256 of
+ * the credential (credential-verifier.js). The raw credential exists only in the decision that issues
+ * it and in the join-result that carries it to the player.
  *
- * Password (§9). Optional, DM-only, exact string comparison (no normalization), 1-128 UTF-16 code
+ * Password (§9). Optional, DM-only, exact comparison (no trim, no normalization), 1-128 UTF-16 code
  * units. Checked before any seat is claimed; a failure claims nothing. Changing or removing it affects
  * new admissions only. The lock is separate: a locked room refuses new claims even with the password.
+ * Milestone 7C.1: the model keeps only a PBKDF2 verifier (password-verifier.js), never the plaintext;
+ * setPassword() is asynchronous and the last call wins.
+ *
+ * Asynchronous edge, synchronous decision (7C.1). Hashing and PBKDF2 are WebCrypto, so asynchronous.
+ * They all happen in prepareAdmission(), which reads the current password verifier and returns a proof
+ * (the presented credential's verifier, the result of the password check tagged with the password's
+ * generation, and a freshly issued credential with its verifier). decideAdmission() is still the one
+ * synchronous decision, made against the state at that moment: throttles, lock, seat, and whether the
+ * proof's password check is for the password that is current now. If the password changed (or was set)
+ * after the check began, the decision asks for a new proof ({ retry: true }) instead of using it; this
+ * counts nothing. A password removed meanwhile just isn't checked. A throttled peer or room derives
+ * nothing. requestAdmission() runs both, in a loop, for callers with nothing to check in between; the
+ * session host (session-players.js) runs them itself, one request at a time per peer.
  *
  * Every request, in this order: peer id well-formed -> peer not throttled (request and failure limits)
  * -> request well-formed -> session running. Then, for a NEW CLAIM (join-request), as §7 orders it:
@@ -63,18 +80,31 @@
  *     an old one never comes back. (The cost, a player stranded if the result carrying the new
  *     credential is lost, matters once a reconnecting client exists: Milestone 7.)
  *
- * Results. A successful requestAdmission returns { ok, seat, credential, effects }, effects being
+ * Recovery (7C.1). exportRecoveryState() returns plain JSON-safe data: the next seat number, the lock,
+ * the password verifier and every seat (id, name, enabled, the claim's credential verifier). Never a
+ * peer id, a connection state, a raw credential, the plaintext password, throttle state or counts.
+ * createAdmissionModel({ recoveryState }) restores one after a strict check (parseRecoveryState): the
+ * whole record or nothing. Every restored claim is claimed-disconnected (no connection survives a host
+ * refresh), so the seat stays reserved and its player can reclaim it with its credential as usual.
+ *
+ * Results. A successful decision returns { ok, seat, credential, effects }, effects being
  * { disconnect: [], replaced: [peerId] } (replaced: the transport a reclaim took the seat from, at
  * most one). effects are host-internal: protocol-v1's encodeJoinResult copies only seat and
  * credential, so no peer id ever reaches a player.
  */
 import { createAttemptLimiter } from './admission-throttle.js';
+import { CREDENTIAL_BYTES, CREDENTIAL_PATTERN, isCredential, isCredentialVerifier, generateCredential, credentialVerifier, issueCredential, sameVerifier } from './credential-verifier.js';
+import { PASSWORD_KDF, createPasswordVerifier, verifyPassword, isPasswordVerifier } from './password-verifier.js';
+
+export { CREDENTIAL_BYTES, CREDENTIAL_PATTERN, isCredential, generateCredential };
 
 export const MAX_SEATS = 32; // a generous table; bounds memory and the admission-state message
 export const MAX_SEAT_NAME = 40;
 export const MAX_PASSWORD_LENGTH = 128;
-export const CREDENTIAL_BYTES = 32;
-export const CREDENTIAL_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+export const RECOVERY_STATE_VERSION = 1;
+const MAX_SEAT_NUMBER = 999999; // seat ids are s1..s999999
+// How many times one request is prepared again because the password changed while it was checked.
+const MAX_PREPARE_ATTEMPTS = 3;
 const SEAT_ID = /^s[1-9][0-9]{0,5}$/;
 const PEER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -91,26 +121,48 @@ export const THROTTLE = Object.freeze({
 });
 
 export const isSeatId = (v) => typeof v === 'string' && SEAT_ID.test(v);
-export const isCredential = (v) => typeof v === 'string' && CREDENTIAL_PATTERN.test(v);
 export const isPasswordValue = (v) => typeof v === 'string' && v.length >= 1 && v.length <= MAX_PASSWORD_LENGTH;
 const isPeerId = (v) => typeof v === 'string' && PEER_ID.test(v);
 const isSeatName = (v) => typeof v === 'string' && v.trim().length >= 1 && v.length <= MAX_SEAT_NAME;
 
-/** A fresh seat-session credential: 256 random bits, base64url. */
-export function generateCredential(cryptoObj = globalThis.crypto) {
-  const bytes = new Uint8Array(CREDENTIAL_BYTES);
-  cryptoObj.getRandomValues(bytes);
-  let binary = '';
-  for (const b of bytes) binary += String.fromCharCode(b);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
+const exactKeys = (obj, keys) => {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return false;
+  const own = Object.keys(obj).sort();
+  const want = [...keys].sort();
+  return own.length === want.length && own.every((k, i) => k === want[i]);
+};
+const seatNumber = (id) => Number(id.slice(1));
 
-// Same result for equal strings; the time doesn't depend on where they first differ.
-function sameString(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < Math.max(a.length, b.length); i++) diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
-  return diff === 0;
+/**
+ * Strictly check a recovery record (exportRecoveryState's shape) before anything is restored from it.
+ * Returns { ok: true, value } with a detached copy, or { ok: false, error } (a fixed string). Stored data
+ * is not trusted for being local: every field, length, encoding and relation is checked.
+ */
+export function parseRecoveryState(state) {
+  const fail = (error) => ({ ok: false, error });
+  if (!exactKeys(state, ['v', 'nextSeat', 'locked', 'passwordVerifier', 'seats'])) return fail('bad record shape');
+  if (state.v !== RECOVERY_STATE_VERSION) return fail('unknown version');
+  if (!Number.isInteger(state.nextSeat) || state.nextSeat < 1 || state.nextSeat > MAX_SEAT_NUMBER + 1) return fail('bad nextSeat');
+  if (typeof state.locked !== 'boolean') return fail('bad lock');
+  if (state.passwordVerifier !== null && !isPasswordVerifier(state.passwordVerifier)) return fail('bad password verifier');
+  if (!Array.isArray(state.seats) || state.seats.length > MAX_SEATS) return fail('bad seats');
+  const ids = new Set();
+  const seats = [];
+  for (const seat of state.seats) {
+    if (!exactKeys(seat, ['id', 'name', 'enabled', 'claim'])) return fail('bad seat shape');
+    if (!isSeatId(seat.id) || seatNumber(seat.id) >= state.nextSeat) return fail('bad seat id');
+    if (ids.has(seat.id)) return fail('duplicate seat id');
+    ids.add(seat.id);
+    if (!isSeatName(seat.name)) return fail('bad seat name');
+    if (typeof seat.enabled !== 'boolean') return fail('bad seat enabled');
+    if (seat.claim !== null) {
+      if (!exactKeys(seat.claim, ['credentialVerifier']) || !isCredentialVerifier(seat.claim.credentialVerifier)) return fail('bad claim');
+      if (!seat.enabled) return fail('claimed disabled seat');
+    }
+    seats.push({ id: seat.id, name: seat.name, enabled: seat.enabled, claim: seat.claim && { credentialVerifier: seat.claim.credentialVerifier } });
+  }
+  const passwordVerifier = state.passwordVerifier && { salt: state.passwordVerifier.salt, iterations: state.passwordVerifier.iterations, hash: state.passwordVerifier.hash };
+  return { ok: true, value: { v: RECOVERY_STATE_VERSION, nextSeat: state.nextSeat, locked: state.locked, passwordVerifier, seats } };
 }
 
 export function seatState(seat) {
@@ -126,12 +178,16 @@ const monotonicNow = () => (globalThis.performance && typeof globalThis.performa
  * @param {object} [options]
  * @param {Crypto} [options.crypto]
  * @param {() => number} [options.now]
+ * @param {number} [options.passwordIterations]  PBKDF2 rounds for new password verifiers (tests use fewer)
+ * @param {object} [options.recoveryState]       an exportRecoveryState() record to restore; throws if invalid
  */
-export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, now = monotonicNow } = {}) {
-  const seats = new Map(); // id -> { id, name, enabled, claim }
+export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, now = monotonicNow, passwordIterations = PASSWORD_KDF.iterations, recoveryState } = {}) {
+  const seats = new Map(); // id -> { id, name, enabled, claim: null | { peerId, verifier, connected } }
   const admitted = new Map(); // peerId -> seatId (connected peers admitted to a seat)
   let nextSeat = 1;
-  let password = null;
+  let passwordVerifier = null; // { salt, iterations, hash } (password-verifier.js), never the plaintext
+  let passwordGeneration = 0; // changes whenever the password does: a check is valid for one generation
+  let passwordCalls = 0; // setPassword calls, so the last call wins over a slower earlier derivation
   let locked = false;
   let ended = false;
   const limits = {
@@ -179,10 +235,100 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
     return seat;
   };
 
-  function admit(seat, peerId, credential) {
-    seat.claim = { peerId, credential, connected: true };
+  function admit(seat, peerId, verifier) {
+    seat.claim = { peerId, verifier, connected: true };
     admitted.set(peerId, seat.id);
     stats.accepted += 1;
+  }
+
+  function applyPassword(verifier) {
+    passwordVerifier = verifier;
+    passwordGeneration += 1;
+  }
+
+  if (recoveryState !== undefined) {
+    const parsed = parseRecoveryState(recoveryState);
+    if (!parsed.ok) throw new Error(`invalid recovery state: ${parsed.error}`);
+    const r = parsed.value;
+    nextSeat = r.nextSeat;
+    locked = r.locked;
+    if (r.passwordVerifier) applyPassword(r.passwordVerifier);
+    for (const seat of r.seats) {
+      // No connection survives a host refresh: every claim comes back claimed-disconnected.
+      seats.set(seat.id, { id: seat.id, name: seat.name, enabled: seat.enabled, claim: seat.claim ? { peerId: null, verifier: seat.claim.credentialVerifier, connected: false } : null });
+    }
+  }
+
+  /**
+   * The one admission decision, synchronous, against the state now. `proof` comes from
+   * prepareAdmission() for this request. Returns a result, or { ok: false, retry: true } when the proof's
+   * password check is not for the current password (prepare again; nothing was counted).
+   */
+  function decide(peerId, request, proof) {
+    if (!isPeerId(peerId)) return reject('malformed-request', null);
+    if (!limits.peerRequests.allowed(peerId) || !limits.peerFailures.allowed(peerId)) return throttled(peerId);
+    if (!proof || !proof.issued || !isCredentialVerifier(proof.issued.verifier)) throw new Error('decideAdmission needs a proof from prepareAdmission');
+    const attempt = Number.isInteger(proof.attempt) ? proof.attempt : 0;
+    if (attempt === 0) limits.peerRequests.record(peerId); // one request, counted once however often it is prepared
+    if (!request || typeof request !== 'object' || !isSeatId(request.seatId)) return reject('malformed-request', peerId, { failure: 'peer' });
+    if (ended) return reject('session-ended', peerId);
+
+    if (request.kind === 'rejoin') {
+      if (!isCredential(request.credential)) return reject('malformed-request', peerId, { failure: 'peer' });
+      if (admitted.has(peerId)) return reject('already-admitted', peerId);
+      const seat = seats.get(request.seatId);
+      if (!seat || !seat.claim || !sameVerifier(seat.claim.verifier, proof.presented)) return reject('invalid-credential', peerId, { failure: 'peer' });
+      // Milestone 7A.1: the credential is the authority, whether or not the claim's old transport
+      // still looks connected (a mobile reconnect usually arrives before the host notices the old
+      // one died). The old peer stops being admitted here, before anything else runs, so nothing it
+      // does later (a message, its link closing, peerDisconnected) can touch the new claim.
+      const replaced = seat.claim.connected && seat.claim.peerId !== peerId ? [seat.claim.peerId] : [];
+      for (const old of replaced) admitted.delete(old);
+      admit(seat, peerId, proof.issued.verifier); // rotated: the presented credential dies now
+      return { ok: true, seat: { id: seat.id, name: seat.name }, credential: proof.issued.credential, effects: { disconnect: [], replaced } };
+    }
+
+    if (request.kind !== 'join') return reject('malformed-request', peerId, { failure: 'peer' });
+    if (request.password !== undefined && !isPasswordValue(request.password)) return reject('malformed-request', peerId, { failure: 'peer' });
+    if (!limits.roomFailures.allowed('room')) return throttled(peerId);
+    if (locked) return reject('room-locked', peerId);
+    if (passwordVerifier !== null) {
+      // The check must be for the password that is current now, not one changed meanwhile.
+      if (proof.passwordOk === undefined || proof.passwordGeneration !== passwordGeneration) {
+        if (attempt + 1 < MAX_PREPARE_ATTEMPTS) return { ok: false, retry: true };
+        return reject('bad-password', peerId); // the DM kept changing it: refused, not counted as a guess
+      }
+      if (proof.passwordOk !== true) return reject('bad-password', peerId, { failure: 'room' });
+    }
+    const seat = seats.get(request.seatId);
+    if (!seat) return reject('unknown-seat', peerId);
+    if (!seat.enabled) return reject('seat-disabled', peerId);
+    if (seat.claim) return reject('seat-unavailable', peerId);
+    if (admitted.has(peerId)) return reject('already-admitted', peerId);
+    admit(seat, peerId, proof.issued.verifier);
+    return { ok: true, seat: { id: seat.id, name: seat.name }, credential: proof.issued.credential, effects: { disconnect: [], replaced: [] } };
+  }
+
+  /**
+   * The asynchronous part of a request: hashing and PBKDF2, no decision and no state change. Reads the
+   * current password verifier and tags its result with that password's generation.
+   */
+  async function prepare(peerId, request, { attempt = 0 } = {}) {
+    const proof = { attempt, issued: await issueCredential(cryptoObj), presented: null, passwordGeneration, passwordOk: undefined };
+    if (!request || typeof request !== 'object') return proof;
+    if (request.kind === 'rejoin') {
+      // A reclaim never involves the room password.
+      if (isCredential(request.credential)) proof.presented = await credentialVerifier(request.credential, cryptoObj);
+      return proof;
+    }
+    if (request.kind !== 'join' || passwordVerifier === null) return proof;
+    // A throttled peer or room is refused without deriving anything (the decision says 'throttled').
+    const allowed = isPeerId(peerId) && limits.peerRequests.allowed(peerId) && limits.peerFailures.allowed(peerId) && limits.roomFailures.allowed('room');
+    if (!allowed) return proof;
+    const verifier = passwordVerifier;
+    proof.passwordGeneration = passwordGeneration;
+    proof.passwordOk = isPasswordValue(request.password) ? await verifyPassword(verifier, request.password, { crypto: cryptoObj }) : false;
+    return proof;
   }
 
   return {
@@ -191,7 +337,7 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
     createSeat(name) {
       live();
       if (!isSeatName(name)) throw new Error('bad seat name');
-      if (seats.size >= MAX_SEATS) throw new Error('too many seats');
+      if (seats.size >= MAX_SEATS || nextSeat > MAX_SEAT_NUMBER) throw new Error('too many seats');
       const seat = { id: `s${nextSeat++}`, name, enabled: true, claim: null };
       seats.set(seat.id, seat);
       return seat.id;
@@ -230,11 +376,19 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
       return release(seatOf(seatId), 'seat-reset');
     },
 
-    /** null removes the password. Affects new admissions only. */
-    setPassword(value) {
+    /**
+     * null removes the password (at once). A string derives a new verifier (a fresh salt) and replaces
+     * the old one; the plaintext is not kept. Asynchronous; the last call wins (a slower earlier one is
+     * discarded). Affects new admissions only.
+     */
+    async setPassword(value) {
       live();
       if (value !== null && !isPasswordValue(value)) throw new Error('bad password');
-      password = value;
+      const call = ++passwordCalls;
+      if (value === null) return void applyPassword(null);
+      const verifier = await createPasswordVerifier(value, { iterations: passwordIterations, crypto: cryptoObj });
+      if (call !== passwordCalls || ended) return;
+      applyPassword(verifier);
     },
 
     setLocked(value) {
@@ -245,48 +399,21 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
     // ---- Players ---------------------------------------------------------------------------------
 
     /**
-     * The one admission decision. `request` is a validated join-request ({ seatId, password? }) or
-     * rejoin-request ({ seatId, credential }) from `peerId`, an ephemeral transport id (never
-     * authentication). Returns { ok: true, seat: { id, name }, credential, effects: { disconnect,
-     * replaced } } or
+     * `request` is a validated join-request ({ seatId, password? }) or rejoin-request ({ seatId,
+     * credential }) from `peerId`, an ephemeral transport id (never authentication).
+     *   prepareAdmission(peerId, request, { attempt })  async: the proof (no decision, no state change)
+     *   decideAdmission(peerId, request, proof)         sync: the decision, or { retry: true }
+     *   requestAdmission(peerId, request)               async: both, until decided
+     * A decision is { ok: true, seat: { id, name }, credential, effects: { disconnect, replaced } } or
      * { ok: false, reason } with a JOIN_REJECT_REASONS code (protocol-v1.js).
      */
-    requestAdmission(peerId, request) {
-      if (!isPeerId(peerId)) return reject('malformed-request', null);
-      if (!limits.peerRequests.allowed(peerId) || !limits.peerFailures.allowed(peerId)) return throttled(peerId);
-      limits.peerRequests.record(peerId);
-      if (!request || typeof request !== 'object' || !isSeatId(request.seatId)) return reject('malformed-request', peerId, { failure: 'peer' });
-      if (ended) return reject('session-ended', peerId);
-
-      if (request.kind === 'rejoin') {
-        if (!isCredential(request.credential)) return reject('malformed-request', peerId, { failure: 'peer' });
-        if (admitted.has(peerId)) return reject('already-admitted', peerId);
-        const seat = seats.get(request.seatId);
-        if (!seat || !seat.claim || !sameString(seat.claim.credential, request.credential)) return reject('invalid-credential', peerId, { failure: 'peer' });
-        // Milestone 7A.1: the credential is the authority, whether or not the claim's old transport
-        // still looks connected (a mobile reconnect usually arrives before the host notices the old
-        // one died). The old peer stops being admitted here, before anything else runs, so nothing it
-        // does later (a message, its link closing, peerDisconnected) can touch the new claim.
-        const replaced = seat.claim.connected && seat.claim.peerId !== peerId ? [seat.claim.peerId] : [];
-        for (const old of replaced) admitted.delete(old);
-        const credential = generateCredential(cryptoObj); // rotated: the presented one dies now
-        admit(seat, peerId, credential);
-        return { ok: true, seat: { id: seat.id, name: seat.name }, credential, effects: { disconnect: [], replaced } };
+    prepareAdmission: prepare,
+    decideAdmission: decide,
+    async requestAdmission(peerId, request) {
+      for (let attempt = 0; ; attempt++) {
+        const result = decide(peerId, request, await prepare(peerId, request, { attempt }));
+        if (!result.retry) return result;
       }
-
-      if (request.kind !== 'join') return reject('malformed-request', peerId, { failure: 'peer' });
-      if (request.password !== undefined && !isPasswordValue(request.password)) return reject('malformed-request', peerId, { failure: 'peer' });
-      if (!limits.roomFailures.allowed('room')) return throttled(peerId);
-      if (locked) return reject('room-locked', peerId);
-      if (password !== null && !sameString(password, request.password)) return reject('bad-password', peerId, { failure: 'room' });
-      const seat = seats.get(request.seatId);
-      if (!seat) return reject('unknown-seat', peerId);
-      if (!seat.enabled) return reject('seat-disabled', peerId);
-      if (seat.claim) return reject('seat-unavailable', peerId);
-      if (admitted.has(peerId)) return reject('already-admitted', peerId);
-      const credential = generateCredential(cryptoObj);
-      admit(seat, peerId, credential);
-      return { ok: true, seat: { id: seat.id, name: seat.name }, credential, effects: { disconnect: [], replaced: [] } };
     },
 
     /** The peer's connection closed: its seat stays claimed (and reclaimable) but disconnected. */
@@ -312,14 +439,15 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
     },
 
     /**
-     * Whether `credential` is the live credential of `seatId` in this session. For tests only (the DM
-     * never holds credentials): never call it with peer input, as it skips throttling. Peers reclaim
-     * through requestAdmission.
+     * Whether `credential` is the live credential of `seatId` in this session (async: it is hashed). For
+     * tests only (the DM never holds credentials): never call it with peer input, as it skips
+     * throttling. Peers reclaim through requestAdmission.
      */
-    credentialValid(seatId, credential) {
+    async credentialValid(seatId, credential) {
       if (!isSeatId(seatId) || !isCredential(credential)) return false;
+      const presented = await credentialVerifier(credential, cryptoObj);
       const seat = seats.get(seatId);
-      return !!(seat && seat.claim && sameString(seat.claim.credential, credential));
+      return !!(seat && seat.claim && sameVerifier(seat.claim.verifier, presented));
     },
 
     /**
@@ -333,7 +461,8 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
       ended = true;
       seats.clear();
       admitted.clear();
-      password = null;
+      passwordCalls += 1; // a derivation still running is discarded
+      applyPassword(null);
       locked = false;
       Object.values(limits).forEach((l) => l.clear());
       return effects;
@@ -351,7 +480,7 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
     admissionState() {
       return {
         locked,
-        passwordRequired: password !== null,
+        passwordRequired: passwordVerifier !== null,
         seats: [...seats.values()].filter((s) => s.enabled).map((s) => ({ id: s.id, name: s.name, available: !s.claim })),
       };
     },
@@ -365,7 +494,24 @@ export function createAdmissionModel({ crypto: cryptoObj = globalThis.crypto, no
     diagnostics() {
       const states = { available: 0, claimed: 0, 'claimed-disconnected': 0, disabled: 0 };
       for (const s of seats.values()) states[seatState(s)] += 1;
-      return { ended, locked, passwordSet: password !== null, seats: states, admitted: admitted.size, ...stats };
+      return { ended, locked, passwordSet: passwordVerifier !== null, seats: states, admitted: admitted.size, ...stats };
+    },
+
+    /**
+     * Milestone 7C.1: what a host recovery record may hold (7C.2 stores it). Plain, JSON-safe, detached
+     * data: the next seat number, the lock, the password verifier and the seats with their claims'
+     * credential verifiers. Never a peer id, a connection state, a raw credential, the plaintext
+     * password, throttles or counts. null once the session has ended.
+     */
+    exportRecoveryState() {
+      if (ended) return null;
+      return {
+        v: RECOVERY_STATE_VERSION,
+        nextSeat,
+        locked,
+        passwordVerifier: passwordVerifier && { salt: passwordVerifier.salt, iterations: passwordVerifier.iterations, hash: passwordVerifier.hash },
+        seats: [...seats.values()].map((s) => ({ id: s.id, name: s.name, enabled: s.enabled, claim: s.claim ? { credentialVerifier: s.claim.verifier } : null })),
+      };
     },
   };
 }

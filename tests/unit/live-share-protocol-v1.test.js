@@ -103,12 +103,12 @@ describe('protocol v1: player -> host', () => {
 });
 
 describe('protocol v1: host -> player', () => {
-  it('admission-state carries only the sanitized seats, lock and password flag', () => {
-    const model = createAdmissionModel();
+  it('admission-state carries only the sanitized seats, lock and password flag', async () => {
+    const model = createAdmissionModel({ passwordIterations: 10000 });
     const a = model.createSeat('Caleb');
     model.createSeat('Jester');
-    model.setPassword('secret-pw');
-    const { credential } = model.requestAdmission('peer-1', { kind: 'join', seatId: a, password: 'secret-pw' });
+    await model.setPassword('secret-pw');
+    const { credential } = await model.requestAdmission('peer-1', { kind: 'join', seatId: a, password: 'secret-pw' });
     const encoded = encodeAdmissionState(model.admissionState());
     expect(encoded.ok).toBe(true);
     expect(encoded.text).not.toMatch(/secret-pw|peer-1/);

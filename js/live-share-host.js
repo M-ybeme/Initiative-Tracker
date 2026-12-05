@@ -497,17 +497,28 @@ function closePasswordEditor({ focus = false } = {}) {
   $('ls-set-password').setAttribute('aria-expanded', 'false');
   if (focus) $('ls-set-password').focus();
 }
-function savePassword() {
-  if (!isLive()) return;
+// Milestone 7C.1: setting a password derives its verifier first (PBKDF2, tens of milliseconds), so it
+// is awaited; the form waits meanwhile and a second Save is ignored. The old password stands until the
+// new one applies, and an error leaves it in place.
+let savingPassword = false;
+async function savePassword() {
+  if (!isLive() || savingPassword) return;
   const value = $('ls-password').value;
   if (value.length === 0) return passwordError('Enter a password, or press Cancel.');
   if (value.length > MAX_PASSWORD_LENGTH) return passwordError(`A password can be at most ${MAX_PASSWORD_LENGTH} characters.`);
+  const session = players;
+  savingPassword = true;
+  $('ls-password-form').setAttribute('aria-busy', 'true');
   try {
-    players.setPassword(value);
+    await session.setPassword(value);
   } catch {
-    return passwordError("That didn't work. Try again.");
+    if (players === session && isLive()) passwordError("That didn't work. Try again.");
+    return;
+  } finally {
+    savingPassword = false;
+    $('ls-password-form').removeAttribute('aria-busy');
   }
-  closePasswordEditor({ focus: true });
+  if (players === session && isLive()) closePasswordEditor({ focus: true });
 }
 function passwordError(text) {
   $('ls-password-error').textContent = text;
@@ -923,7 +934,8 @@ $('ls-show-password').addEventListener('click', () => {
 });
 $('ls-clear-password').addEventListener('click', () => {
   if (!isLive()) return;
-  players.setPassword(null);
+  // Removing applies at once (no derivation); a failure is unexpected and leaves the password set.
+  players.setPassword(null).catch(() => {});
   closePasswordEditor();
   $('ls-set-password').focus();
 });

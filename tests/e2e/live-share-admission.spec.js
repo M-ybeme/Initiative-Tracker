@@ -219,6 +219,8 @@ test.describe('Live Share admission on real peers (5B.2)', () => {
     const guesser = await connectPlayer(browser, joinUrl);
     expect(await chooseSeat(guesser.player, 'Brom', { password: 'nope' })).toBe('That password is incorrect.');
     for (let i = 0; i < 4; i++) await sendRaw(guesser.player, { v: 1, type: 'join-request', seatId: 's2', password: `guess${i}` });
+    // 7C.1: each guess is checked by PBKDF2 on the host first; wait for all five answers.
+    await expect.poll(async () => (await playerLog(guesser.player)).filter((m) => m.type === 'join-result').map((m) => m.reason), { timeout: 10000 }).toEqual(Array(5).fill('bad-password'));
     expect(await chooseSeat(guesser.player, 'Brom', { password: 'open sesame' })).toBe('Too many attempts. Try again shortly.');
     expect((await playerLog(guesser.player)).every((m) => ADMISSION.has(m.type))).toBe(true);
     await expect(session.locator('[data-testid="seat"][data-seat-id="s2"]')).toHaveAttribute('data-state', 'available');
@@ -245,6 +247,8 @@ test.describe('Live Share admission on real peers (5B.2)', () => {
       for (let j = 0; j < 5; j++) await sendRaw(f.player, { v: 1, type: 'join-request', seatId: 's2', password: `flood${i}-${j}` });
     }
     await expect.poll(async () => (await diagnostics(session)).players.admission.throttled, { timeout: 10000 }).toBeGreaterThan(0);
+    // 7C.1: guesses are answered after PBKDF2; let every one be decided before the lock changes.
+    for (const f of flooders) await expect.poll(async () => (await playerLog(f.player)).filter((m) => m.type === 'join-result').length, { timeout: 15000 }).toBe(5);
     await setRoomLocked(session, true);
     const back = await connectPlayer(browser, joinUrl);
     await sendRaw(back.player, { v: 1, type: 'rejoin-request', seatId: seatA, credential: ariaCredential });
@@ -273,6 +277,41 @@ test.describe('Live Share admission on real peers (5B.2)', () => {
     for (const p of everyone) expect(p.errors).toEqual([]);
     await hostContext.close();
     for (const p of everyone) await p.context.close();
+  });
+
+  test('7C.1: Change password replaces the old one (now held as a PBKDF2 verifier); Remove opens the room', async ({ browser }) => {
+    test.setTimeout(60000);
+    const { hostContext, session, hostErrors, joinUrl } = await dmWithMap(browser);
+    await addSeat(session, 'Aria');
+    await addSeat(session, 'Brom');
+    await addSeat(session, 'Cael');
+    await setRoomPassword(session, 'first secret');
+    await expect(session.getByTestId('room-password')).toBeHidden(); // saved: the editor closed
+    // Change: the editor closes only once the new verifier is in place.
+    await setRoomPassword(session, 'Second Secret');
+    await expect(session.getByTestId('room-password')).toBeHidden();
+    await expect(session.getByTestId('password-status')).toHaveText('Required');
+
+    const old = await connectPlayer(browser, joinUrl);
+    expect(await chooseSeat(old.player, 'Aria', { password: 'first secret' })).toBe('That password is incorrect.');
+    expect(await chooseSeat(old.player, 'Aria', { password: 'second secret' })).toBe('That password is incorrect.'); // exact: case counts
+    expect(await chooseSeat(old.player, 'Aria', { password: 'Second Secret' })).toBe('Joined as Aria');
+
+    await removeRoomPassword(session);
+    await expect(session.getByTestId('password-status')).toHaveText('Off');
+    const open = await connectPlayer(browser, joinUrl);
+    await expect(open.player.getByTestId('join-password')).toBeHidden();
+    expect(await chooseSeat(open.player, 'Brom')).toBe('Joined as Brom');
+
+    const diag = JSON.stringify(await diagnostics(session));
+    for (const secret of ['first secret', 'Second Secret']) {
+      expect(diag).not.toContain(secret);
+      expect(JSON.stringify(await playerLog(open.player))).not.toContain(secret);
+    }
+    expect(hostErrors).toEqual([]);
+    for (const p of [old, open]) expect(p.errors).toEqual([]);
+    await hostContext.close();
+    for (const p of [old, open]) await p.context.close();
   });
 
   test('hostile clients, before and after admission, get nothing and disturb no one', async ({ browser }) => {

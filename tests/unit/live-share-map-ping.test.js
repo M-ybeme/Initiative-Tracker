@@ -22,13 +22,13 @@ const ping = (x, y, extra = {}) => ({ v: 1, type: 'map-ping', surface: 'battle-m
 // ---- Protocol ------------------------------------------------------------------------------------
 
 describe('protocol v1: map-ping from a player', () => {
-  it('accepts exactly { surface, x, y } and returns a fresh copy', () => {
+  it('accepts exactly { surface, x, y } and returns a fresh copy', async () => {
     expect(PING_SURFACES).toEqual(['battle-map']);
     expect(parsePlayerMessage(raw({ type: 'map-ping', surface: 'battle-map', x: 120.5, y: -3 }))).toEqual({ ok: true, message: { type: 'map-ping', surface: 'battle-map', x: 120.5, y: -3 } });
     expect(parsePlayerMessage(raw({ type: 'map-ping', surface: 'battle-map', x: MAX_COORD, y: -MAX_COORD })).ok).toBe(true);
   });
 
-  it('refuses missing fields, extra fields and anything that claims an identity, a time or a target', () => {
+  it('refuses missing fields, extra fields and anything that claims an identity, a time or a target', async () => {
     for (const fields of [{ surface: 'battle-map', x: 1 }, { surface: 'battle-map', y: 1 }, { x: 1, y: 1 }, {}]) {
       expect(parsePlayerMessage(raw({ type: 'map-ping', ...fields }))).toMatchObject({ ok: false, error: 'missing field' });
     }
@@ -37,7 +37,7 @@ describe('protocol v1: map-ping from a player', () => {
     }
   });
 
-  it('refuses coordinates that are not finite numbers in the map coordinate range', () => {
+  it('refuses coordinates that are not finite numbers in the map coordinate range', async () => {
     for (const bad of ['1', null, true, [], [1], {}, { x: 1 }, MAX_COORD + 1, -MAX_COORD - 1, 1e300, Number.MAX_VALUE]) {
       expect(parsePlayerMessage(raw({ type: 'map-ping', surface: 'battle-map', x: bad, y: 1 }))).toMatchObject({ ok: false, error: 'bad ping point' });
       expect(parsePlayerMessage(raw({ type: 'map-ping', surface: 'battle-map', x: 1, y: bad }))).toMatchObject({ ok: false, error: 'bad ping point' });
@@ -50,7 +50,7 @@ describe('protocol v1: map-ping from a player', () => {
     expect(parsePlayerMessage('{"v":1,"type":"map-ping","surface":"battle-map","x":NaN,"y":1}')).toMatchObject({ ok: false, error: 'malformed JSON' });
   });
 
-  it('refuses other surfaces, and oversized messages through the channel limit', () => {
+  it('refuses other surfaces, and oversized messages through the channel limit', async () => {
     for (const surface of ['initiative', 'Battle-Map', 'battle-map ', '', null, 1, ['battle-map']]) {
       expect(parsePlayerMessage(raw({ type: 'map-ping', surface, x: 1, y: 1 }))).toMatchObject({ ok: false, error: 'bad ping surface' });
     }
@@ -64,13 +64,13 @@ describe('protocol v1: map-ping from a player', () => {
 describe('protocol v1: map-ping from the host', () => {
   const accepted = { surface: 'battle-map', id: 3, x: 10, y: 20.25, seat: { id: 's1', name: 'Aria' } };
 
-  it('encodes exactly the accepted event, which the player reads back unchanged', () => {
+  it('encodes exactly the accepted event, which the player reads back unchanged', async () => {
     const encoded = encodeMapPing({ ...accepted, seat: { ...accepted.seat, state: 'claimed', peerId: 'p1' } });
     expect(JSON.parse(encoded.text)).toEqual({ v: 1, type: 'map-ping', ...accepted }); // the seat's other fields never go
     expect(parseHostMessage(encoded.text)).toEqual({ ok: true, message: { type: 'map-ping', ...accepted } });
   });
 
-  it('refuses a malformed event', () => {
+  it('refuses a malformed event', async () => {
     const bad = [
       { ...accepted, id: 0 },
       { ...accepted, id: 1.5 },
@@ -106,12 +106,12 @@ describe('ping limiter (PING_LIMIT)', () => {
     limiter = createAttemptLimiter({ ...PING_LIMIT, maxKeys: 16, now: () => t });
   });
 
-  it('is a human-speed limit, tighter than the general inbound one', () => {
+  it('is a human-speed limit, tighter than the general inbound one', async () => {
     expect(PING_LIMIT).toEqual({ limit: 4, windowMs: 4000 });
     expect(PING_LIMIT.limit / PING_LIMIT.windowMs).toBeLessThan(INBOUND_LIMIT.limit / INBOUND_LIMIT.windowMs);
   });
 
-  it('allows a normal sequence, refuses a burst beyond the limit, and recovers after the window', () => {
+  it('allows a normal sequence, refuses a burst beyond the limit, and recovers after the window', async () => {
     expect([1, 2, 3, 4].map(() => tryPing('p1'))).toEqual([true, true, true, true]);
     expect(tryPing('p1')).toBe(false);
     t += PING_LIMIT.windowMs - 1;
@@ -120,14 +120,14 @@ describe('ping limiter (PING_LIMIT)', () => {
     expect(tryPing('p1')).toBe(true);
   });
 
-  it('keeps players apart: one player at the limit leaves the others alone', () => {
+  it('keeps players apart: one player at the limit leaves the others alone', async () => {
     for (let i = 0; i < 10; i++) tryPing('p1');
     expect(tryPing('p2')).toBe(true);
     expect(tryPing('p3')).toBe(true);
     expect(tryPing('p1')).toBe(false);
   });
 
-  it('keeps bounded state, forgets one player on its own, and treats a clock that went back as a new window', () => {
+  it('keeps bounded state, forgets one player on its own, and treats a clock that went back as a new window', async () => {
     for (let i = 0; i < 40; i++) tryPing(`peer-${i}`);
     expect(limiter.size).toBe(16);
     for (let i = 0; i < 4; i++) tryPing('p1');
@@ -229,7 +229,7 @@ function setup() {
     getAsset: () => null,
     hasAsset: () => false,
     onChange: () => (changes += 1),
-    admission: createAdmissionModel({ now: time.now }),
+    admission: createAdmissionModel({ now: time.now, passwordIterations: 10000 }),
     setTimer: time.setTimer,
     clearTimer: time.clearTimer,
     now: time.now,
@@ -241,10 +241,11 @@ function connect(id) {
   expect(players.attach(id, link)).toBe(true);
   return link;
 }
-function joined(id, name) {
+async function joined(id, name) {
   const seatId = players.createSeat(name);
   const link = connect(id);
   link.receive({ v: 1, type: 'join-request', seatId });
+  await players.idle();
   expect(players.peerState(id)).toBe('admitted');
   return { link, seatId };
 }
@@ -255,16 +256,16 @@ describe('session host: map pings', () => {
   let B;
   let C;
   let waiting;
-  beforeEach(() => {
+  beforeEach(async () => {
     setup();
-    A = joined('p1', 'Aria');
-    B = joined('p2', 'Bram');
-    C = joined('p3', 'Cyd');
+    A = await joined('p1', 'Aria');
+    B = await joined('p2', 'Bram');
+    C = await joined('p3', 'Cyd');
     players.createSeat('Dara');
     waiting = connect('p4'); // connected, not joined
   });
 
-  it("an admitted player's ping goes, as the host's event, to every admitted player (the sender too), never a waiting one", () => {
+  it("an admitted player's ping goes, as the host's event, to every admitted player (the sender too), never a waiting one", async () => {
     const before = changes;
     A.link.receive(ping(400, 300));
     const event = { v: 1, type: 'map-ping', surface: 'battle-map', id: 1, x: 400, y: 300, seat: { id: A.seatId, name: 'Aria' } };
@@ -280,20 +281,20 @@ describe('session host: map pings', () => {
     expect(waiting.pings()).toEqual([]);
   });
 
-  it('the seat shown is the one the host says this peer holds, renamed seats included', () => {
+  it('the seat shown is the one the host says this peer holds, renamed seats included', async () => {
     players.renameSeat(A.seatId, 'Aria the Bold');
     A.link.receive(ping(1, 1));
     expect(C.link.pings()[0].seat).toEqual({ id: A.seatId, name: 'Aria the Bold' });
   });
 
-  it('a waiting (unadmitted) peer cannot ping: refused by the gate, nobody is sent anything', () => {
+  it('a waiting (unadmitted) peer cannot ping: refused by the gate, nobody is sent anything', async () => {
     waiting.receive(ping(400, 300));
     for (const link of [A.link, B.link, C.link, waiting]) expect(link.pings()).toEqual([]);
     expect(players.diagnostics()).toMatchObject({ messagesRefused: 1, lastRefused: 'map-ping while unadmitted', sendsBlocked: 0 });
     expect(pingStats()).toEqual({ accepted: 0, limited: 0, refused: 0 });
   });
 
-  it('malformed, forged and out-of-range pings are protocol errors: no broadcast, and the session goes on', () => {
+  it('malformed, forged and out-of-range pings are protocol errors: no broadcast, and the session goes on', async () => {
     const junk = [
       { v: 1, type: 'map-ping', surface: 'battle-map', x: '400', y: 300 },
       { v: 1, type: 'map-ping', surface: 'battle-map', x: 400 },
@@ -314,7 +315,7 @@ describe('session host: map pings', () => {
     expect(B.link.pings()).toHaveLength(1);
   });
 
-  it('a ping off the shared map, or with no map shared, is refused without an answer', () => {
+  it('a ping off the shared map, or with no map shared, is refused without an answer', async () => {
     const box = computeViewBox(snapshot); // { x: -50, y: -50, w: 900, h: 700 }
     expect(box).toEqual({ x: -50, y: -50, w: 900, h: 700 });
     A.link.receive(ping(box.x - 1, 0));
@@ -328,7 +329,7 @@ describe('session host: map pings', () => {
     for (const link of [A.link, B.link, C.link]) expect(link.pings()).toHaveLength(1);
   });
 
-  it("rate limit: one player's flood is cut to the limit; nobody else is limited; it recovers; nothing is closed", () => {
+  it("rate limit: one player's flood is cut to the limit; nobody else is limited; it recovers; nothing is closed", async () => {
     for (let i = 0; i < 12; i++) A.link.receive(ping(100 + i, 100));
     expect(B.link.pings()).toHaveLength(PING_LIMIT.limit);
     expect(pingStats()).toEqual({ accepted: 4, limited: 8, refused: 0 });
@@ -343,7 +344,7 @@ describe('session host: map pings', () => {
     expect(players.counts()).toMatchObject({ admitted: 3, waiting: 1, closing: 0 });
   });
 
-  it('the general inbound limit still applies on top: a flood past it is dropped unread', () => {
+  it('the general inbound limit still applies on top: a flood past it is dropped unread', async () => {
     // A's join-request was the first message of its window.
     for (let i = 0; i < INBOUND_LIMIT.limit + 20; i++) A.link.receive(ping(1, 1));
     expect(players.diagnostics().messagesDropped).toBe(21);
@@ -358,7 +359,7 @@ describe('session host: map pings', () => {
     ['disabled', () => players.disableSeat(A.seatId)],
     ['left', () => A.link.receive({ v: 1, type: 'leave' })],
   ]) {
-    it(`a ${how} player's pings go nowhere, at once and after its link is gone`, () => {
+    it(`a ${how} player's pings go nowhere, at once and after its link is gone`, async () => {
       remove();
       expect(players.peerState('p1')).toBe('unadmitted');
       A.link.receive(ping(400, 300));
@@ -376,25 +377,26 @@ describe('session host: map pings', () => {
     });
   }
 
-  it('room lock and password affect new joins only: joined players keep pinging; a waiting one still cannot', () => {
+  it('room lock and password affect new joins only: joined players keep pinging; a waiting one still cannot', async () => {
     players.setLocked(true);
-    players.setPassword('hunter2');
+    await players.setPassword('hunter2');
     A.link.receive(ping(10, 10));
     expect(B.link.pings()).toHaveLength(1);
     const dara = players.seats().find((s) => s.name === 'Dara').id;
     waiting.receive({ v: 1, type: 'join-request', seatId: dara, password: 'hunter2' });
+    await players.idle();
     expect(waiting.sent.find((m) => m.type === 'join-result')).toMatchObject({ accepted: false, reason: 'room-locked' });
     waiting.receive(ping(10, 10));
     expect(B.link.pings()).toHaveLength(1);
     expect(waiting.pings()).toEqual([]);
-    players.setPassword(null);
+    await players.setPassword(null);
     players.setLocked(false);
     C.link.receive(ping(20, 20));
     expect(A.link.pings()).toHaveLength(2);
     expect(JSON.stringify(A.link.pings())).not.toContain('hunter2');
   });
 
-  it('a ping is an event, not state: no publication change, no snapshot sent, nothing for a late joiner', () => {
+  it('a ping is an event, not state: no publication change, no snapshot sent, nothing for a late joiner', async () => {
     const published = structuredClone(snapshot);
     const sends = players.diagnostics().snapshots;
     for (let i = 0; i < 3; i++) A.link.receive(ping(50 * i, 50));
@@ -404,20 +406,21 @@ describe('session host: map pings', () => {
     // A late joiner gets the map and no ping.
     const dara = players.seats().find((s) => s.name === 'Dara').id;
     waiting.receive({ v: 1, type: 'join-request', seatId: dara });
+    await players.idle();
     expect(waiting.sent.map((m) => m.type)).toEqual(['admission-state', 'join-result', 'session-state', 'surface-snapshot']);
     // Its own later pings and others' reach it like everyone else's.
     B.link.receive(ping(5, 5));
     expect(waiting.pings()).toEqual([expect.objectContaining({ id: 4, seat: { id: B.seatId, name: 'Bram' } })]);
   });
 
-  it('after the session ends, nothing pings', () => {
+  it('after the session ends, nothing pings', async () => {
     players.end();
     A.link.receive(ping(1, 1));
     for (const link of [A.link, B.link, C.link, waiting]) expect(link.pings()).toEqual([]);
     expect(pingStats().accepted).toBe(0);
   });
 
-  it('diagnostics hold counts only: no point, seat or payload', () => {
+  it('diagnostics hold counts only: no point, seat or payload', async () => {
     A.link.receive(ping(123.25, 456.75));
     for (let i = 0; i < 6; i++) B.link.receive(ping(1, 1));
     const diag = JSON.stringify(players.diagnostics());
@@ -439,7 +442,7 @@ describe("player's ping layer", () => {
     svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   });
 
-  it('draws a ping at its world point, never catching a press, on top of the map', () => {
+  it('draws a ping at its world point, never catching a press, on top of the map', async () => {
     svg.append(document.createElementNS('http://www.w3.org/2000/svg', 'rect'));
     expect(layer.show(event(1, 120.5, -40), 50)).toBe(true);
     layer.attach(svg);
@@ -457,14 +460,14 @@ describe("player's ping layer", () => {
     expect(svg.querySelectorAll('.ls-ping')).toHaveLength(1);
   });
 
-  it('seat names are text, never markup', () => {
+  it('seat names are text, never markup', async () => {
     layer.show(event(1, 0, 0, '<img src=x onerror=alert(1)>'), 50);
     layer.attach(svg);
     expect(svg.querySelector('img')).toBeNull();
     expect(svg.querySelector('.ls-ping-label').textContent).toBe('<img src=x onerror=alert(1)>');
   });
 
-  it('expires after its lifetime, leaving no node and no timer', () => {
+  it('expires after its lifetime, leaving no node and no timer', async () => {
     layer.attach(svg);
     layer.show(event(1), 50);
     time.advance(1000);
@@ -478,7 +481,7 @@ describe("player's ping layer", () => {
     expect(layer.stats()).toEqual({ showing: 0, shown: 2, expired: 2, replaced: 0 });
   });
 
-  it('ignores a repeated event id, keeps at most MAX_PINGS, and clear() removes every ping and timer at once', () => {
+  it('ignores a repeated event id, keeps at most MAX_PINGS, and clear() removes every ping and timer at once', async () => {
     layer.attach(svg);
     expect(layer.show(event(1), 50)).toBe(true);
     expect(layer.show(event(1), 50)).toBe(false);
