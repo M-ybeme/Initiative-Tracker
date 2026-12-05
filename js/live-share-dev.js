@@ -304,8 +304,10 @@ function initHost() {
 //     the host no longer honors is answered invalid-credential, which clears it: "Your previous seat
 //     can no longer be restored." and the normal join form.
 //   - Only while the DM's Live Share page stays open: closing or reloading it still ends the room (host
-//     recovery is 7B/7C). Keeping the map converged across a host restart, and resetting the asset
-//     cache's transfers for a new connection, is 7A.3.
+//     recovery is 7B/7C).
+//   - 7A.3: each admission (a normal join or a reclaim) starts a new receive epoch: the snapshot
+//     revision floor and the asset cache's transfer state are reset (joinAccepted); verified assets,
+//     the map on screen and the player's view stay.
 //
 // Each connection is one TRANSPORT (relay socket + peer link) with a generation number. Opening a new
 // one retires the old one first, and every callback checks its generation, so nothing from an old or
@@ -533,6 +535,14 @@ function initPlayer(roomId) {
   };
   // Admitted, by a normal join or a reclaim: the seat is the host's answer, never the form's choice.
   const joinAccepted = (accepted) => {
+    // 7A.3: a new admission starts a new receive epoch. Synchronously, before this message handler
+    // returns, so the host's first snapshot and asset answers after its join-result (each a later
+    // message) already find it: the host's current snapshot is applied whatever its revision, and
+    // nothing about the old connection's asset transfers (waiting, partial, failed, retries) carries
+    // over. Verified assets, the map on screen and the player's view stay. (The old connection's own
+    // messages are already dropped by the transport generation check.)
+    receiver.resetForAdmission();
+    assets.resetTransport();
     seat = accepted;
     admitted = true;
     password.value = ''; // not needed any more, and not left in the page
@@ -921,9 +931,6 @@ function initPlayer(roomId) {
     } else if (message.type === 'surface-snapshot') {
       if (message.surface !== 'battle-map' || !admitted) return;
       receiver.receive(message.snapshot);
-      // Back after a lost connection, and the host sends the revision already shown: it is current.
-      // (A host whose revisions restarted is not handled here: 7A.3.)
-      if (mapStale && latest && message.snapshot.revision === receiver.lastAppliedRevision) markMapLive(receiver.lastAppliedRevision);
       diag.snapshots = receiver.stats();
       renderDiagnostics();
     } else if (message.type === 'asset-meta') {
@@ -944,6 +951,9 @@ function initPlayer(roomId) {
   // A seat record for this room (a reload): reconnect to it, never showing the join form first.
   if (!recovery.beginFromStorage()) openTransport(0);
   diagnosticsSources.recovery = () => recovery.stats();
+  // Counts only, read at each render (7A.3: the reset counters must be current, not as of the last snapshot).
+  diagnosticsSources.snapshots = () => receiver.stats();
+  diagnosticsSources.assets = () => assets.stats();
   renderDiagnostics();
 }
 

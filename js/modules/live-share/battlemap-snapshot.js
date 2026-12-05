@@ -212,9 +212,14 @@ export function validateBattleMapSnapshot(payload) {
  * `reject(error)` counts a message that failed validation. `stats()` is safe for diagnostics: counts
  * and revisions only, never snapshot content.
  *
- * Revisions come from the host page's seam, which restarts at 1 when the Battle Map page loads. A
- * receiver belongs to one connection to one host page, which a host reload always closes, so the
- * revisions it sees always come from one seam. (Reconnect, Milestone 7, will start a fresh receiver.)
+ * One receiver per surface (the player page has one, for the Battle Map).
+ *
+ * Revisions are the host's, and only compare within one admission. Milestone 7A.3: when the host
+ * admits this player again on a fresh connection (a reconnect), `resetForAdmission()` lowers the floor
+ * to 0, so the host's current snapshot is applied whatever its revision. Today's host keeps counting
+ * up, but a recovered host (7C) restarts its revisions. The reset opens a new revision epoch: from the
+ * first snapshot applied in it, older and repeated revisions are ignored again. It changes nothing
+ * else: nothing is applied or cleared until the host's next snapshot, so the map on screen stays.
  */
 export function createSnapshotReceiver({ onApply }) {
   let lastApplied = 0;
@@ -226,6 +231,7 @@ export function createSnapshotReceiver({ onApply }) {
     lastSnapshotReceivedRevision: null,
     lastSnapshotAppliedRevision: null,
     lastSnapshotError: null,
+    revisionFloorResets: 0,
   };
 
   return {
@@ -245,6 +251,11 @@ export function createSnapshotReceiver({ onApply }) {
     reject(error) {
       stats.snapshotsRejectedInvalid += 1;
       stats.lastSnapshotError = String(error).slice(0, 200);
+    },
+    /** A new admission (7A.3): the next snapshot is applied whatever its revision. */
+    resetForAdmission() {
+      lastApplied = 0;
+      stats.revisionFloorResets += 1;
     },
     get lastAppliedRevision() {
       return lastApplied;

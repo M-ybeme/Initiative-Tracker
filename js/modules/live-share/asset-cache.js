@@ -29,6 +29,19 @@
  *
  * Object URLs live only in memory for this session: a background no longer shown is revoked, and
  * dispose() revokes everything (Leave, session end). Nothing is stored in IndexedDB or localStorage.
+ *
+ * Milestone 7A.3, one session across several connections: when the player is admitted again on a fresh
+ * connection (a reconnect), resetTransport() forgets everything about the old connection's transfers
+ * and keeps what is verified.
+ *   KEEP   the cache (bytes that hashed to their id, and their object URLs), the background shown and
+ *          the last snapshot synced: content-addressed, so the same on any connection.
+ *   RESET  waiting (asked on the old connection: its answer will never come), transfers (partial
+ *          bytes), verifying, tries (a fresh retry budget), failed (every reason is a conclusion about
+ *          the old connection's transfers; the fresh budget bounds a retry), superseded.
+ * A hash check still running when the reset happens belongs to the old epoch: when it finishes it
+ * changes nothing (no cache entry, no failure, no object URL), even if the same id is arriving again
+ * on the new connection. Messages from the old connection itself never get here: the player page
+ * drops them (its transport generation check).
  */
 import { CHUNK_BYTES, MAX_REQUEST_IDS, matchesMime, sha256Hex } from './asset-protocol.js';
 
@@ -56,6 +69,7 @@ export function createAssetCache({
   let displayedBackground = null; // { assetId, url, width, height } of the map it was drawn for
   let latest = null; // the last snapshot synced, so the rest can be requested as answers come in
   let disposed = false;
+  let epoch = 0; // the connection's transfers this state belongs to (7A.3: resetTransport)
   const stats = {
     requested: 0,
     requestMessages: 0,
@@ -67,6 +81,8 @@ export function createAssetCache({
     aborted: 0,
     bytesReceived: 0,
     revoked: 0,
+    transportResets: 0,
+    staleVerifications: 0, // hash checks from before a transport reset, discarded when they finished
   };
 
   const referencedIds = (snapshot) => {
@@ -90,6 +106,7 @@ export function createAssetCache({
   }
 
   async function complete(assetId, transfer) {
+    const mine = epoch;
     transfers.delete(assetId);
     verifying.add(assetId); // still on its way: not to be asked for again meanwhile
     const { meta, buffer } = transfer;
@@ -98,6 +115,11 @@ export function createAssetCache({
       try {
         hash = await sha256Hex(buffer, subtle);
       } catch {}
+    }
+    if (mine !== epoch) {
+      // The connection these bytes came over was replaced meanwhile: nothing of it counts any more.
+      stats.staleVerifications += 1;
+      return;
     }
     verifying.delete(assetId);
     if (hash === null) return fail(assetId, matchesMime(buffer, meta.mime) ? 'could not hash' : 'not the claimed image type');
@@ -297,6 +319,22 @@ export function createAssetCache({
       revokeObjectURL(entry.url);
       stats.revoked += 1;
       stats.cached = cache.size;
+    },
+
+    /**
+     * A new admission on a fresh connection (7A.3): forget the old connection's transfer state, keep
+     * every verified asset. Idempotent. Nothing is requested here: the host's next snapshot does that.
+     */
+    resetTransport() {
+      if (disposed) return;
+      epoch += 1;
+      waiting.clear();
+      transfers.clear();
+      verifying.clear();
+      tries.clear();
+      failed.clear();
+      superseded.clear();
+      stats.transportResets += 1;
     },
 
     /** Release every object URL and forget everything (Leave, session end). */

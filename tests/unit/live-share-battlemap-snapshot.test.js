@@ -420,6 +420,7 @@ describe('snapshot receiver: latest state wins', () => {
       lastSnapshotReceivedRevision: 4,
       lastSnapshotAppliedRevision: 9,
       lastSnapshotError: null,
+      revisionFloorResets: 0,
     });
   });
 

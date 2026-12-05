@@ -1039,7 +1039,70 @@ The player page now takes its seat back by itself after a page reload or a lost 
 
 **Two tabs holding the same record** (a duplicated tab): no cross-tab lock. Host authority and rotation decide. The first valid reclaim wins and rotates; the other tab's link is closed (7A.1), it tries its spent credential once, gets `invalid-credential`, clears its record and stops on the join form. No ping-pong.
 
-**Not in 7A.2 (7A.3):** resetting the player's snapshot revision floor and the asset cache's transfer state on a new admission. A same-page reconnect to an unchanged host converges today because the host's revisions keep increasing, and the "not live" mark clears when a snapshot of the revision already shown arrives. Convergence after a host refresh is not claimed.
+**7A.3 (§6.10)** resets the player's snapshot revision floor and the asset cache's transfer state on each new admission.
+
+### 6.10 Player receive state across connections (Milestone 7A.3, 2026-12-05)
+
+7A.2 gives the player a fresh connection and its seat back. 7A.3 makes what the player receives converge on that connection. **With 7A.1–7A.3, 7A (player reconnect) is complete.** Milestone 7 is not: host refresh needs 7B (relay grace and resume, opt-in per host: §10) and 7C.
+
+**Before 7A.3:**
+- The snapshot receiver (`battlemap-snapshot.js`, one per surface; the player page has one, for the Battle Map) kept one revision floor, `lastApplied`, for the life of the page. A recovered host (7C) restarts its revisions at 1, so the player would ignore every snapshot it sent as stale and keep the old map forever.
+- The asset cache (`asset-cache.js`) kept the dead connection's transfer state. An id asked for on that connection stayed "asked for" (its answer can never come) and was never asked for again: its image stayed "Loading…" for good. Partial transfers, used-up retry budgets and "not delivered" failures carried over too. A hash check still running when the connection died could also finish into the new connection's transfer of the same asset.
+
+**The trigger:** the host's accepted `join-result`, normal join or reclaim (`joinAccepted` on the player page). Never when a reconnect attempt starts, the relay or data channel opens, `admission-state` arrives or an attempt fails: until the host admits the player there is nothing authoritative to converge on, so a failed attempt, or "Couldn't reconnect", keeps the last map, the verified images and the revision floor exactly as they were.
+
+**The order,** all inside the handler of the accepted `join-result`, before it returns:
+1. The old connection is already retired: its transport generation was replaced when this connection opened, and the page drops all its messages and callbacks (7A.2).
+2. `receiver.resetForAdmission()`: the revision floor goes to 0.
+3. `assets.resetTransport()`: the old connection's transfer state goes (below).
+4. The seat and status are updated. A reclaim's rotated credential was already saved by the recovery controller.
+
+The host sends its snapshot and asset answers only after the `join-result`, each as its own data-channel message, and the page handles one message completely before the next. So the first post-admission message always finds the reset done. No timers.
+
+**Revision floor:**
+- After the reset the host's current snapshot is applied whatever its revision (1 after a host recovery; the same or a higher one from today's host, which keeps counting).
+- It opens a new revision epoch, not a hole: from the first snapshot applied in it, repeated and older revisions are ignored again.
+- Nothing else changes: the reset applies, clears and replays nothing. The map on screen stays until the host's snapshot replaces it, and the player's pan and zoom stay by the usual rule (kept unless the map itself changed size or transform). No blank or loading flash.
+- One receiver per surface, so a future second surface (Initiative) gets its own receiver and its own reset at the same point. Nothing here assumes the Battle Map is the only one.
+- 7A.2's special case ("mark live when the same revision arrives again") is gone: the same revision is now simply applied.
+
+**Asset cache, KEEP vs RESET** (`resetTransport()`; content-addressed, so a verified asset is the same asset on any connection):
+
+| State | | Why |
+| --- | --- | --- |
+| `cache` (bytes that hashed to their id; kind, MIME, size; the object URL) | keep | verified, immutable |
+| `displayedBackground`, `latest` | keep | what is on screen; the host's next snapshot replaces `latest` |
+| `waiting` | reset | asked on the old connection: the answer can never come |
+| `transfers` | reset | partial bytes from the old connection |
+| `verifying` | reset | the hash check belongs to the old connection (below) |
+| `tries` | reset | a fresh retry budget (`MAX_REQUESTS_PER_ASSET`, 3) per admission |
+| `failed` | reset | every reason is a conclusion about the old connection's transfers (not delivered, refused, bad or conflicting chunks, hash mismatch). The fresh budget bounds a retry. |
+| `superseded` | reset | the host's next snapshot says what is current |
+
+- Idempotent. It requests nothing: the host's next snapshot does. A verified asset that snapshot still references is not transferred again.
+- **Async hash checks:** the cache has a transport epoch, bumped by the reset. A check that started before the reset changes nothing when it finishes (no cache entry, no object URL, no failure, no change to a new transfer of the same id), even if its bytes were correct. Counted as `staleVerifications`.
+- **Late messages from the old connection** (an `asset-abort` that would cancel the new transfer, a snapshot that would raise the new floor, a removal) carry no connection identity, so the cache can't tell them apart. The page's transport generation check drops them before they reach the cache or the receiver.
+- **Terminal paths are unchanged:** Leave, kick, reset, disable, End and page teardown still call `dispose()`, which revokes every object URL. A transport reset revokes nothing.
+- **Memory:** the reset drops the only references to partial buffers. There are no timers or AbortControllers in the cache. A stale hash check keeps its buffer until it finishes, then drops it.
+
+**Page reload:** all memory is gone, so the receiver and cache start empty and every asset is requested again. Nothing is persisted for reload: no persistent asset cache (deferred).
+
+**Host side:** no change. A reconnect makes no new revision, recomposes no background, saves nothing and touches no draft. The reclaimed peer is sent the current snapshot, as any newly admitted peer is. Pings are unchanged: cleared on a lost connection, never replayed, working again after the new admission.
+
+**Diagnostics** (counts only): `snapshots.revisionFloorResets`, `assets.transportResets`, `assets.staleVerifications`. The player's troubleshooting panel now reads the snapshot and asset counts at each render.
+
+**Tests:**
+- `tests/unit/live-share-transport-reset.test.js`:
+  - receiver: stale before a reset, revision 1 after, protection back, nothing else changed, twice, one surface per receiver;
+  - cache: verified assets kept (no request, the same URL), a waiting id asked again, a partial transfer replaced byte-exact, a used-up retry budget renewed but still bounded, other failures forgotten, superseded, a changed asset, twice, after dispose;
+  - two held-hash races: a correct stale check installs nothing; a failing stale check can't fail or cut off the new transfer.
+- `tests/e2e/live-share-reconnect.spec.js`:
+  - a dropped link: the image is shown from the cache (requested and received once), the zoom kept, no new host revision;
+  - a lower revision after the reconnect (the host's revisions shifted down on the player's side, as a recovered host would send them) is applied, then stale and repeated ones are ignored again;
+  - an image asked for on a connection that died is asked again and arrives;
+  - late messages handed to the old channel's own handler (an abort, a revision 999 snapshot, a removal) change nothing;
+  - the held-TURN test: a failed attempt resets nothing; the admission back resets once.
+- **Retry exhaustion is unit-tested, not in a browser:** making a real host fail the same transfer exactly three times isn't deterministic. The browser test of the dead connection's asset state is the waiting case above.
 
 **Diagnostics** (`recovery` in the player's troubleshooting details): mode, `reconnectAttempts`, `reconnectSucceeded`, `reconnectFailed`, `automaticRejoinSent`, `saveFailed`, `recoveryRecordPresent`, `storageErrors`, the scheduler's state and counts. Never a credential, seat id, room id or storage contents; no history.
 

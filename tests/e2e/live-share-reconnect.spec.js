@@ -51,7 +51,23 @@ function instrumentPlayer() {
       return onmessage.get.call(this);
     },
     set(fn) {
-      onmessage.set.call(this, (e) => (window.__dropEnded && typeof e.data === 'string' && e.data.includes('"session-ended"') ? undefined : fn(e)));
+      onmessage.set.call(this, (e) => {
+        const text = typeof e.data === 'string' ? e.data : null;
+        if (text && text.includes('"surface-snapshot"')) window.__lastSnapshotText = text;
+        if (window.__dropEnded && text && text.includes('"session-ended"')) return undefined;
+        // Asset answers (metadata, chunks, aborts) that never arrive.
+        if (window.__dropAssets && (!text || text.includes('"type":"asset-'))) return undefined;
+        if (text && text.includes('"surface-snapshot"') && (typeof window.__revisionShift === 'number' || window.__duplicateSnapshots)) {
+          // What a host whose revisions restarted would send (7C): the same snapshot, a lower revision.
+          const m = JSON.parse(text);
+          if (typeof window.__revisionShift === 'number') m.revision -= window.__revisionShift;
+          const ev = new MessageEvent('message', { data: JSON.stringify(m) });
+          fn(ev);
+          if (window.__duplicateSnapshots) fn(ev);
+          return undefined;
+        }
+        return fn(e);
+      });
     },
   });
   // While frozen, nothing this page closes really closes: the host keeps seeing the old connection (a
@@ -162,6 +178,16 @@ test.describe('Live Share player reconnect (7A.2)', () => {
     expect(revision).toBeGreaterThan(0);
     const [before] = await records(p.player);
     expect(await seen(p.player, '__pcs')).toBe(1);
+    // The map image is here, and the player has zoomed in (a local view).
+    await expect(p.player.getByTestId('map-assets')).toHaveText('Map image shown.', { timeout: 15000 });
+    await p.player.locator(MAP).scrollIntoViewIfNeeded();
+    const fitted = await p.player.locator(MAP).getAttribute('viewBox');
+    await p.player.locator(MAP).hover();
+    await p.player.mouse.wheel(0, -400);
+    await expect.poll(() => p.player.locator(MAP).getAttribute('viewBox')).not.toBe(fitted);
+    const zoomed = await p.player.locator(MAP).getAttribute('viewBox');
+    const assetsBefore = (await diagnostics(p.player)).assets;
+    const hostRevision = (await hostSnapshot(host)).revision;
 
     await dropLink(p.player);
     // A burst of reasons to try now while reconnecting: still one attempt at a time.
@@ -195,6 +221,17 @@ test.describe('Live Share player reconnect (7A.2)', () => {
     await expect(session.getByTestId('player-count')).toHaveText('2 players joined', { timeout: 10000 });
     await expect.poll(async () => (await diagnostics(host)).players?.replaced ?? 0, { timeout: 5000 }).toBe(0); // a dropped seat, not a takeover
 
+    // 7A.3: the new admission reset the revision floor and the asset transfers, and kept what is
+    // verified: the map image is shown from the cache (asked for once, received once, ever), and the
+    // player's zoom stayed. The reconnect itself changed nothing on the host (no new revision).
+    await expect(p.player.getByTestId('map-assets')).toHaveText('Map image shown.');
+    await expect(p.player.locator('.ls-background-image')).toHaveCount(1);
+    expect(await p.player.locator(MAP).getAttribute('viewBox')).toBe(zoomed);
+    const assetsAfter = (await diagnostics(p.player)).assets;
+    expect(assetsAfter).toMatchObject({ requested: assetsBefore.requested, received: assetsBefore.received, failed: 0, transportResets: 2 });
+    expect((await diagnostics(p.player)).snapshots.revisionFloorResets).toBe(2); // the join, then the reclaim
+    expect((await hostSnapshot(host)).revision).toBe(hostRevision);
+
     // Updates reach the reconnected player; a ping goes and comes back.
     const next = await moveAndSave(300);
     await expect.poll(() => playerRevision(p.player), { timeout: 15000 }).toBe(next);
@@ -216,6 +253,120 @@ test.describe('Live Share player reconnect (7A.2)', () => {
     await hostContext.close();
     await p.context.close();
     await other.context.close();
+  });
+
+  // 7A.3: a host whose revisions restarted (what 7C host recovery will do). Modelled on the player's
+  // side: from the reconnect on, every snapshot arrives with its revision shifted down, so the host's
+  // current snapshot comes in as revision 1 while the player has shown a higher one.
+  test('after a reconnect the host\'s current snapshot is applied even with a lower revision; stale and repeated revisions are ignored again', async ({ browser }) => {
+    test.setTimeout(90000);
+    const { hostContext, host, session, hostErrors, joinUrl, moveAndSave } = await dmWithMap(browser);
+    await addSeat(session, 'Aria');
+    const p = await joined(browser, joinUrl, 'Aria');
+    await moveAndSave(200);
+    const high = await moveAndSave(300);
+    await expect.poll(() => playerRevision(p.player), { timeout: 15000 }).toBe(high);
+    expect(high).toBeGreaterThan(2);
+
+    await p.player.evaluate((shift) => (window.__revisionShift = shift), high - 1);
+    await dropLink(p.player);
+    await expect(state(p.player)).toHaveAttribute('data-state', 'connected', { timeout: 30000 });
+    // The host sent its current snapshot (revision `high`), seen as revision 1: applied.
+    await expect.poll(() => playerRevision(p.player), { timeout: 15000 }).toBe(1);
+    await expect(p.player.getByTestId('map-status')).toHaveText('Live — revision 1');
+    await expect(p.player.getByTestId('map-assets')).toHaveText('Map image shown.');
+    expect((await hostSnapshot(host)).revision).toBe(high); // nothing changed on the host
+
+    // The new epoch moves on: the next save arrives as revision 2.
+    await moveAndSave(400);
+    await expect.poll(() => playerRevision(p.player), { timeout: 15000 }).toBe(2);
+    // Stale protection is back: a snapshot delivered twice is applied once.
+    const ignored = (await diagnostics(p.player)).snapshots.snapshotsIgnoredStale;
+    await p.player.evaluate(() => (window.__duplicateSnapshots = true));
+    await moveAndSave(500);
+    await expect.poll(() => playerRevision(p.player), { timeout: 15000 }).toBe(3);
+    await expect.poll(async () => (await diagnostics(p.player)).snapshots.snapshotsIgnoredStale).toBe(ignored + 1);
+    await expect(p.player.locator(`${MAP} .ls-token`)).toHaveCount(1);
+
+    expect(hostErrors).toEqual([]);
+    expect(p.errors).toEqual([]);
+    await hostContext.close();
+    await p.context.close();
+  });
+
+  // 7A.3: the old connection's asset transfer state doesn't carry over. Here the first connection
+  // asked for the map image and its answers never arrived: without the reset the image stays
+  // "asked for" forever and is never asked for again on the new connection.
+  test('an asset asked for on a connection that died is asked for again after the reconnect and arrives', async ({ browser }) => {
+    test.setTimeout(90000);
+    const { hostContext, session, hostErrors, joinUrl } = await dmWithMap(browser);
+    await addSeat(session, 'Aria');
+    const p = await openPlayer(browser, joinUrl);
+    await expect(p.player.getByTestId('join-panel')).toBeVisible({ timeout: 20000 });
+    await p.player.evaluate(() => (window.__dropAssets = true));
+    expect(await chooseSeat(p.player, 'Aria')).toBe('Joined as Aria');
+    await expect(state(p.player)).toHaveAttribute('data-state', 'connected', { timeout: 15000 });
+    // The host sent the image; none of it reached the page.
+    await expect.poll(async () => (await diagnostics(session)).assets.sent, { timeout: 15000 }).toBeGreaterThanOrEqual(1);
+    await expect(p.player.getByTestId('map-assets')).toHaveText('Loading the map image…');
+    expect((await diagnostics(p.player)).assets).toMatchObject({ requested: 1, received: 0, waiting: 1 });
+
+    await p.player.evaluate(() => (window.__dropAssets = false));
+    await dropLink(p.player);
+    await expect(state(p.player)).toHaveAttribute('data-state', 'connected', { timeout: 30000 });
+    await expect(p.player.getByTestId('map-assets')).toHaveText('Map image shown.', { timeout: 15000 });
+    await expect(p.player.locator('.ls-background-image')).toHaveCount(1);
+    expect((await diagnostics(p.player)).assets).toMatchObject({ requested: 2, received: 1, failed: 0, waiting: 0 });
+
+    expect(hostErrors).toEqual([]);
+    expect(p.errors).toEqual([]);
+    await hostContext.close();
+    await p.context.close();
+  });
+
+  // 7A.3: after the new admission, nothing from the retired connection may reach the map, the assets or
+  // the session: not a late asset abort (it would cancel the new connection's transfer of the same
+  // asset), not a late snapshot (it would raise the new revision floor), not a late removal. The asset
+  // cache can't tell connections apart; the page's transport generation check is what stops them.
+  // Deterministic: the messages are handed straight to the old channel's own message handler.
+  test('late messages from the retired connection change nothing: no abort of the new transfer, no revision, no removal', async ({ browser }) => {
+    test.setTimeout(90000);
+    const { hostContext, host, session, hostErrors, joinUrl } = await dmWithMap(browser);
+    await addSeat(session, 'Aria');
+    const bgId = (await hostSnapshot(host)).background.assetId;
+    const p = await openPlayer(browser, joinUrl);
+    await expect(p.player.getByTestId('join-panel')).toBeVisible({ timeout: 20000 });
+    await p.player.evaluate(() => (window.__dropAssets = true)); // the image never arrives on either connection
+    expect(await chooseSeat(p.player, 'Aria')).toBe('Joined as Aria');
+    await expect(state(p.player)).toHaveAttribute('data-state', 'connected', { timeout: 15000 });
+    await p.player.evaluate(() => (window.__oldChannel = window.__lsPlayerChannel));
+    await dropLink(p.player);
+    await expect(state(p.player)).toHaveAttribute('data-state', 'connected', { timeout: 30000 });
+    // The new connection asked for the image again; its transfer is under way (answers held).
+    await expect.poll(async () => (await diagnostics(p.player)).assets.requested, { timeout: 15000 }).toBe(2);
+    await expect.poll(async () => (await diagnostics(session)).assets.sent, { timeout: 15000 }).toBeGreaterThanOrEqual(2);
+    const revision = await playerRevision(p.player);
+    await p.player.evaluate(() => (window.__dropAssets = false));
+
+    await p.player.evaluate((assetId) => {
+      const old = window.__oldChannel;
+      const deliver = (m) => old.onmessage(new MessageEvent('message', { data: typeof m === 'string' ? m : JSON.stringify(m) }));
+      deliver({ v: 1, type: 'asset-abort', assetId, reason: 'limit' });
+      const snapshot = JSON.parse(window.__lastSnapshotText);
+      snapshot.revision = 999;
+      deliver(snapshot);
+      deliver({ v: 1, type: 'session-ended', reason: 'kicked' });
+    }, bgId);
+    await expect(state(p.player)).toHaveAttribute('data-state', 'connected');
+    expect(await playerRevision(p.player)).toBe(revision);
+    expect((await diagnostics(p.player)).assets).toMatchObject({ failed: 0, aborted: 0, waiting: 1 });
+    await expect(p.player.getByTestId('map-assets')).not.toHaveText('The map image could not be loaded.');
+    expect(await records(p.player)).toHaveLength(1);
+
+    expect(hostErrors).toEqual([]);
+    expect(p.errors).toEqual([]);
+    await hostContext.close();
+    await p.context.close();
   });
 
   // The mobile case 7A.1 exists for: the player's side has lost the connection, but the host still sees
@@ -563,6 +714,13 @@ test.describe('Live Share player reconnect (7A.2)', () => {
       return { ws: window.__ws, pcs: window.__pcs, state: document.getElementById('ls-player').dataset.state, rejoins: window.__sent.filter((t) => t === 'rejoin-request').length };
     });
     expect(afterA).toEqual({ ws: 1, pcs: 1, state: 'reconnecting', rejoins: 0 }); // A opened nothing, changed nothing
+    // 7A.3: an attempt that failed reset nothing: the receive state is reset only when the host admits
+    // the player again (the one reset so far is the original join's). The map and its image stay.
+    await player.getByTestId('map-fit').dispatchEvent('click'); // re-renders the diagnostics (no actionability wait: the clock is paused)
+    const during = await diagnostics(player);
+    expect([during.snapshots.revisionFloorResets, during.assets.transportResets]).toEqual([1, 1]);
+    expect(during.assets).toMatchObject({ failed: 0 });
+    await expect(player.getByTestId('map-assets')).toHaveText('Map image shown.');
 
     // B's request answers: B, still the current attempt, reconnects normally.
     await player.evaluate(() => window.__iceGates[1]());
@@ -573,6 +731,8 @@ test.describe('Live Share player reconnect (7A.2)', () => {
     expect(await seen(player, '__ws')).toBe(2); // the first connection and B's: none for A
     expect(await seen(player, '__pcs')).toBe(2);
     expect((await diagnostics(player)).recovery).toMatchObject({ mode: 'idle', reconnectAttempts: 2, reconnectSucceeded: 1, automaticRejoinSent: 1 });
+    const settled = await diagnostics(player);
+    expect([settled.snapshots.revisionFloorResets, settled.assets.transportResets]).toEqual([2, 2]); // the join and the one admission back
 
     expect(hostErrors).toEqual([]);
     expect(errors).toEqual([]);
