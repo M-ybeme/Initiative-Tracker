@@ -2,7 +2,7 @@
 // with a scripted stand-in for RTCPeerConnection. The real WebRTC path is covered end to end by
 // tests/e2e/live-share-networking.spec.js.
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { PeerLink, BUFFERED_LOW_WATER_BYTES } from '../../js/modules/live-share/peer-link.js';
+import { PeerLink, BUFFERED_LOW_WATER_BYTES, MAX_REMOTE_CANDIDATES } from '../../js/modules/live-share/peer-link.js';
 
 class FakeChannel {
   constructor(label) {
@@ -63,6 +63,10 @@ class FakePC {
   setIce(state) {
     this.iceConnectionState = state;
     this.oniceconnectionstatechange && this.oniceconnectionstatechange();
+  }
+  setConnection(state) {
+    this.connectionState = state;
+    this.onconnectionstatechange && this.onconnectionstatechange();
   }
 }
 
@@ -148,6 +152,23 @@ describe('PeerLink failure classification', () => {
     await link.handleSignal({ kind: 'description', description: { type: 'answer', sdp: 'v=0 answer' } });
     pc.setIce('failed');
     expect(failures[0].kind).toBe('ice');
+  });
+
+  it('connection "failed" while ICE only reads "disconnected" (consent lost, M8) -> ice, link closed', async () => {
+    const { link, failures, pc } = makeLink('host');
+    await link.start();
+    await link.handleSignal({ kind: 'description', description: { type: 'answer', sdp: 'v=0 answer' } });
+    pc.setIce('connected');
+    pc.channel.readyState = 'open';
+    pc.channel.onopen && pc.channel.onopen();
+    expect(link.diagnostics().connectMs).toBeGreaterThanOrEqual(0); // start() to open, one number
+    pc.setIce('disconnected');
+    expect(failures).toEqual([]);
+    pc.setConnection('failed');
+    expect(failures.map((f) => f.kind)).toEqual(['ice']);
+    expect(link.closed).toBe(true);
+    pc.setConnection('failed');
+    expect(failures.length).toBe(1);
   });
 
   it('ICE connected but the channel never opens -> datachannel', async () => {
@@ -296,6 +317,28 @@ describe('PeerLink ICE candidate lifecycle', () => {
     await link.handleSignal(remote('srflx', 2));
     expect(link.diagnostics().candidates).toMatchObject({ remoteReceived: 2, remoteApplied: 1, remoteApplyErrors: 1 });
     expect(link.diagnostics().candidates.lastError).toBe('addIceCandidate failed: OperationError: bad candidate');
+    expect(failures).toEqual([]);
+    link.close();
+  });
+
+  // Milestone 8: a flood of candidates (before or after the description) is bounded per link.
+  it('queues and applies at most MAX_REMOTE_CANDIDATES remote candidates; the rest are dropped and counted, not fatal', async () => {
+    expect(MAX_REMOTE_CANDIDATES).toBe(128);
+    const { link, pc, failures } = makeLink('player');
+    await link.start();
+    for (let i = 0; i < MAX_REMOTE_CANDIDATES - 1; i++) await link.handleSignal(remote('host', i)); // limit - 1
+    expect(link.diagnostics().candidates).toMatchObject({ remotePending: MAX_REMOTE_CANDIDATES - 1, remoteDropped: 0 });
+    await link.handleSignal(remote('srflx', 1000)); // limit
+    expect(link.diagnostics().candidates).toMatchObject({ remotePending: MAX_REMOTE_CANDIDATES, remoteDropped: 0 });
+    await link.handleSignal(remote('srflx', 1001)); // limit + 1: not queued
+    for (let i = 0; i < 500; i++) await link.handleSignal(remote('relay', 2000 + i));
+    expect(link.diagnostics().candidates).toMatchObject({ remoteReceived: MAX_REMOTE_CANDIDATES, remotePending: MAX_REMOTE_CANDIDATES, remoteDropped: 501 });
+    await link.handleSignal(offer); // negotiation goes on; the queue is applied exactly once
+    expect(pc.added).toHaveLength(MAX_REMOTE_CANDIDATES);
+    await link.handleSignal(remote('srflx', 3000)); // after the description: still over the cap
+    expect(pc.added).toHaveLength(MAX_REMOTE_CANDIDATES);
+    expect(link.diagnostics().candidates).toMatchObject({ remoteApplied: MAX_REMOTE_CANDIDATES, remotePending: 0, remoteDropped: 502 });
+    expect(link.diagnostics().candidates.remoteTypes.relay).toBeUndefined();
     expect(failures).toEqual([]);
     link.close();
   });

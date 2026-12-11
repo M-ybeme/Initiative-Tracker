@@ -225,14 +225,26 @@ test.describe('Live Share player-visible background and assets (Milestone 3)', (
         window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true })); // and save it
       };
     });
+    // The session page's sends, timed (chunks and snapshots), and when each new revision was committed.
     await sessionOf(host).evaluate(() => {
       const cue = new BroadcastChannel('test.cue');
+      const T = (window.__m3 = { sends: [], commits: [] });
+      const now = () => performance.now();
+      let cued = false;
       window.__lsOnSend = (data) => {
-        if (typeof data === 'string' && data.includes('"asset-meta"') && data.includes('"background"')) {
-          window.__lsOnSend = null;
+        if (typeof data !== 'string') T.sends.push({ t: now(), chunk: true });
+        else if (data.includes('"surface-snapshot"')) T.sends.push({ t: now(), revision: JSON.parse(data).revision });
+        if (!cued && typeof data === 'string' && data.includes('"asset-meta"') && data.includes('"background"')) {
+          cued = true;
           cue.postMessage('rotate');
         }
       };
+      let last = window.LiveShareSessionHost.committedSnapshot()?.revision;
+      setInterval(() => {
+        const r = window.LiveShareSessionHost.committedSnapshot()?.revision;
+        if (r !== last) T.commits.push({ t: now(), revision: r });
+        last = r;
+      }, 2);
     });
     const { playerContext, player, playerErrors } = await startAndJoin(browser, host);
     await expect(player.locator('.ls-background-image')).toHaveCount(1, { timeout: 30000 });
@@ -242,10 +254,24 @@ test.describe('Live Share player-visible background and assets (Milestone 3)', (
     const chunks = log.map((m, i) => (m.type === 'chunk' ? i : -1)).filter((i) => i > meta);
     expect(chunks.length).toBeGreaterThan(100); // many 16 KiB chunks
     const lastChunk = chunks[chunks.length - 1];
-    // A snapshot for the rotation arrived between the first and the last chunk.
-    const during = log.slice(meta, lastChunk).filter((m) => m.type === 'surface-snapshot');
-    expect(during.length).toBeGreaterThan(0);
     await expect.poll(async () => Number(await player.getByTestId('player-map').getAttribute('data-revision'))).toBe((await hostSnapshot(host)).revision);
+    // The rotation's snapshot is sent as soon as it is committed (within the snapshot sender's 100 ms
+    // throttle), whatever the transfer is doing: the asset sender never holds it back.
+    const T = await sessionOf(host).evaluate(() => window.__m3);
+    const rotation = T.commits.at(-1);
+    const sent = T.sends.find((s) => s.revision === rotation.revision);
+    expect(sent.t - rotation.t).toBeLessThan(150);
+    // Whether the save landed mid-transfer is a race (a save of this map takes about 0.6-0.9 s; a
+    // loopback transfer of its background 0.8-4 s). When chunks were still to be sent, the snapshot
+    // went out ahead of them and reached the player between the first and the last chunk.
+    const lastChunkSent = T.sends.filter((s) => s.chunk).at(-1);
+    if (rotation.t < lastChunkSent.t) {
+      expect(sent.t).toBeLessThan(lastChunkSent.t);
+      const during = log.slice(meta, lastChunk).filter((m) => m.type === 'surface-snapshot');
+      expect(during.length).toBeGreaterThan(0);
+    } else {
+      test.info().annotations.push({ type: 'timing', description: 'the transfer finished before the rotation was committed' });
+    }
     const playerDiag = await diagnostics(player);
     expect(playerDiag.assets).toMatchObject({ received: 1, failed: 0, rejected: 0 });
 

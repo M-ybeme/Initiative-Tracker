@@ -292,6 +292,7 @@ The Battle Map is a tactical combat visualization tool with support for fog-of-w
 - The setting is saved with the map and kept by **Export JSON / Import** (exports always include it; files exported before 2.3.27 have none, and their tokens are visible)
 
 **Live Share publishes only the saved map (v2.3.27; through the Live Share session page since Milestone 5A.4):**
+- **To start Live Share (v2.4.0):** press **Live Share** next to the Save button above the map. It opens the Live Share page in a new tab (or switches to it if it is already open from this Battle Map); press **Start Session** there and send players the join link. Keep the Battle Map open: it is where you edit and save what players see.
 - The room is run by the Live Share session page (`live-share.html`), not by the Battle Map: start Live Share there and keep the Battle Map open in another tab of the same browser. The Battle Map shows a small Live Share panel once a session page is open (with **Open Live Share**, and **Publish from this tab** when another Battle Map tab is the one sharing). Opening it with `?liveshare=1` only shows that panel early, for development
 - Players see the Battle Map as last saved, never your working state. Edits stay private until you save; one save publishes them together (tokens, fog and background in step). The Save button's tooltip says "Save changes and update players" while this tab is sharing
 - A failed save publishes nothing: players keep the last saved map

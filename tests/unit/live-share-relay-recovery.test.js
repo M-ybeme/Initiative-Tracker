@@ -433,14 +433,43 @@ describe('the resume handshake is strict and pre-authentication sockets have no 
     expect(room.nextDeadline()).toBe(room.graceUntil);
   });
 
-  it('waiting resume sockets are bounded per room', () => {
-    const { room, host } = recoveryRoom();
+  it('waiting resume sockets are bounded per room: when full, the oldest goes, not the newcomer (M8)', () => {
+    const { room, host, stats } = recoveryRoom();
     room.leave(host);
-    const waiting = Array.from({ length: RELAY_RECOVERY.maxPendingResumes }, () => fakeConn());
+    const max = RELAY_RECOVERY.maxPendingResumes;
+    const waiting = Array.from({ length: max }, () => fakeConn());
     for (const r of waiting) expect(room.join(r, 'host', 'resume')).toBe(true);
+    expect(room.pending.size).toBe(max); // limit: all wait
+    expect(waiting.every((r) => r.closed === null)).toBe(true);
     const extra = fakeConn();
-    expect(room.join(extra, 'host', 'resume')).toBe(false);
-    expect(extra.closed.code).toBe(CLOSE.RESUME_REFUSED);
+    expect(room.join(extra, 'host', 'resume')).toBe(true); // limit + 1: accepted ...
+    expect(room.pending.size).toBe(max); // ... and the bound holds
+    expect(waiting[0].closed.code).toBe(CLOSE.RESUME_REFUSED); // the oldest was refused
+    expect(waiting.slice(1).every((r) => r.closed === null)).toBe(true);
+    expect(extra.closed).toBeNull();
+    expect(stats.resumesEvicted).toBe(1);
+    room.leave(waiting[0]); // its close callback finds nothing: the room is unchanged
+    expect(room.pending.size).toBe(max);
+  });
+
+  it('sockets that open and never send a token cannot keep the real host from resuming (M8)', () => {
+    const { room, host, tokens, peers } = recoveryRoom(2);
+    room.leave(host);
+    // An attacker with the room id keeps the waiting places full, refilling them as they are evicted.
+    const squat = () => Array.from({ length: RELAY_RECOVERY.maxPendingResumes }, () => {
+      const c = fakeConn('squatter');
+      room.join(c, 'host', 'resume');
+      return c;
+    });
+    squat();
+    const resumer = resume(room, tokens[0]); // the real host's handshake: open, then its token at once
+    expect(resumer.closed).toBeNull();
+    expect(resumer.types()).toEqual(['resumed', 'peer-joined', 'peer-joined']);
+    expect(room.phase).toBe(PHASE.ACTIVE);
+    squat(); // still bounded afterwards, and the resumed host is not among the evicted
+    expect(room.pending.size).toBe(RELAY_RECOVERY.maxPendingResumes);
+    expect(resumer.closed).toBeNull();
+    expect(peers.every((p) => p.closed === null)).toBe(true);
   });
 
   it('a resume for an unknown room is refused and leaves nothing behind', () => {

@@ -66,6 +66,10 @@ export default defineConfig({
         DEV_TURN_URLS: 'turn:127.0.0.1:3479?transport=udp',
         DEV_TURN_USERNAME: process.env.LIVE_SHARE_TEST_TURN_USERNAME,
         DEV_TURN_CREDENTIAL: process.env.LIVE_SHARE_TEST_TURN_CREDENTIAL,
+        // Every test page fetches TURN credentials from the same loopback address, so the per-client
+        // limit (relay/turn-credentials.mjs TURN_REQUEST_LIMIT, 60 a minute) would be shared by every
+        // parallel test. The limit itself is covered by the relay's unit and integration tests.
+        LIVE_SHARE_TURN_REQUESTS_PER_MINUTE: '100000',
       },
     },
   ],

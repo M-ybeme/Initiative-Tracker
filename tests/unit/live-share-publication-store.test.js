@@ -201,6 +201,19 @@ describe('host publication store', () => {
     expect(store.hasAsset(BM, bg1.meta.assetId)).toBe(false);
   });
 
+  it('a pending offer’s asset is never served, even once its bytes arrived and verified (M8)', async () => {
+    offer(A, 1, withBg(bg1), [bg1]);
+    await send(A, 1, bg1);
+    const next = battleMapContent({ background: bg2.meta.assetId, tokens: [{ id: 't1', x: 0, y: 0, w: 1, h: 1, imgSrc: 's' }], art: { s: art1.meta.assetId } });
+    expect(offer(A, 2, next, [bg2, art1])).toMatchObject({ status: 'need' });
+    expect(await send(A, 2, bg2)).toEqual({ status: 'waiting' }); // held, but its publication waits for the art
+    expect(store.getAsset(BM, bg2.meta.assetId)).toBeNull();
+    expect(store.hasAsset(BM, bg2.meta.assetId)).toBe(false);
+    expect(store.hasAsset(BM, bg1.meta.assetId)).toBe(true);
+    await send(A, 2, art1);
+    expect(store.hasAsset(BM, bg2.meta.assetId)).toBe(true);
+  });
+
   it('assets an unfinished offer already received are kept for the offer that supersedes it', async () => {
     const both = battleMapContent({ background: bg1.meta.assetId, tokens: [{ id: 't1', x: 0, y: 0, w: 1, h: 1, imgSrc: 's' }], art: { s: art1.meta.assetId } });
     offer(A, 1, both, [bg1, art1]);

@@ -5,7 +5,7 @@
  * except that PBKDF2 derivations can be held and released in any order, so every race is deterministic.
  */
 import { describe, it, expect, beforeEach } from 'vitest';
-import { createSessionPlayers, ADMISSION_QUEUE_LIMIT } from '../../js/modules/live-share/session-players.js';
+import { createSessionPlayers, ADMISSION_QUEUE_LIMIT, MAX_PLAYER_LINKS } from '../../js/modules/live-share/session-players.js';
 import { createAdmissionModel, THROTTLE } from '../../js/modules/live-share/admission.js';
 import { PASSWORD_KDF } from '../../js/modules/live-share/password-verifier.js';
 
@@ -115,6 +115,35 @@ describe('async password checks: the ordinary path is unchanged', () => {
     await players.idle();
     expect(p2.results()).toEqual([`ok:${a}`]);
     expect(p2.types()).toContain('surface-snapshot');
+  });
+
+  // Milestone 8: PBKDF2 is the host's most expensive admission work (~58 ms per derivation at the
+  // production iteration count). Worst case per window: the room limit, plus one derivation already
+  // running on each of the most links the host keeps (each peer's queue runs one at a time).
+  it('M8: eight concurrent attackers rotating peer ids cost at most roomFailures + MAX_PLAYER_LINKS derivations per window', async () => {
+    const clock = { t: 1_000_000 };
+    held = heldCrypto();
+    model = createAdmissionModel({ crypto: held.crypto, passwordIterations: PASSWORD_KDF.minIterations, now: () => clock.t });
+    players = createSessionPlayers({ getSnapshot: () => snapshot, getAsset: () => null, hasAsset: () => false, admission: model, setTimer: () => 0, clearTimer: () => {} });
+    const seat = players.createSeat('A');
+    await players.setPassword('right');
+    const base = held.state.derivations; // setting the password derives once
+    const bound = THROTTLE.roomFailures.limit + MAX_PLAYER_LINKS;
+    const flood = async (round) => {
+      const links = Array.from({ length: MAX_PLAYER_LINKS }, (_, i) => [`r${round}p${i}`, connect(`r${round}p${i}`)]);
+      for (const [, link] of links) for (let k = 0; k < ADMISSION_QUEUE_LIMIT + 4; k++) link.receive(join(seat, `guess-${round}-${k}`));
+      await players.idle();
+      for (const [id] of links) players.detach(id); // fresh peer ids next round
+    };
+    for (let round = 0; round < 10; round++) await flood(round);
+    const firstWindow = held.state.derivations - base;
+    expect(firstWindow).toBeGreaterThanOrEqual(THROTTLE.roomFailures.limit);
+    expect(firstWindow).toBeLessThanOrEqual(bound);
+    // The next window allows the same again, never more.
+    clock.t += THROTTLE.roomFailures.windowMs;
+    for (let round = 10; round < 20; round++) await flood(round);
+    expect(held.state.derivations - base - firstWindow).toBeLessThanOrEqual(bound);
+    expect(model.diagnostics().accepted).toBe(0);
   });
 
   it('the room-wide limit counts each wrong password once: 19 failures leave room for a right one, 20 do not', async () => {

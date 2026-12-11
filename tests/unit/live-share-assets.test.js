@@ -222,6 +222,12 @@ describe('player asset cache', () => {
       cache.handleMeta(metaOf(bg));
       cache.handleChunk({ ...chunksOf(bg)[0], index: 99 });
     }, true],
+    // M8: sized like the last chunk, so only the index check can refuse it (it must never be written
+    // past the end of the asset's buffer).
+    ['a last-chunk-sized payload at an index past the end', async (bg) => {
+      cache.handleMeta(metaOf(bg));
+      cache.handleChunk({ ...chunksOf(bg).at(-1), index: 99 });
+    }, true],
     ['a conflicting duplicate chunk', async (bg) => {
       cache.handleMeta(metaOf(bg));
       const c = chunksOf(bg)[0];

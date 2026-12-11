@@ -64,6 +64,13 @@ export const RELAY_LIMITS = Object.freeze({
   // maxPeersPerRoom (8 players connecting at once must not get the host ejected).
   rateBurst: 60,
   rateRefillPerSecond: 20,
+  // Milestone 8: peer joins per room, a token bucket for the room. Every accepted join costs the host a
+  // TURN credential fetch, an RTCPeerConnection and an offer, so a client that connects and disconnects
+  // in a loop must not be able to make the host do that without limit. 32 covers a full table joining
+  // at once plus a round of reconnects (8 + 8 + 16 spare); after that, one join every 2 s. A refused
+  // join closes with RATE_LIMITED, which players treat as transient (they retry on their schedule).
+  joinBurst: 32,
+  joinRefillPerSecond: 0.5,
 });
 
 // Milestone 7B: host recovery timing (recovery rooms only).
@@ -74,7 +81,10 @@ export const RELAY_RECOVERY = Object.freeze({
   resumeHandshakeMs: 5 * 1000,
   // After an intentional end or an expired grace, the room id refuses hosts, peers and resumes this long.
   tombstoneMs: 15 * 60 * 1000,
-  // Resume sockets waiting for their handshake at once, per room.
+  // Resume sockets waiting for their handshake at once, per room. Milestone 8: when full, the oldest
+  // waiting socket is refused to make room for the new one (rather than refusing the newcomer), so
+  // sockets that open and never send their token can't keep the real host from resuming: its
+  // handshake completes within one round trip of opening.
   maxPendingResumes: 4,
 });
 
@@ -145,6 +155,8 @@ export function createRelayStats() {
     graceExpired: 0,
     explicitEnds: 0,
     signalsDroppedHostAway: 0,
+    joinsRateLimited: 0, // Milestone 8: peer joins refused by the room's join budget
+    resumesEvicted: 0, // Milestone 8: waiting resume sockets refused to make room for a newer one
   };
 }
 
@@ -189,6 +201,7 @@ export class RelayRoom {
     this.verifier = null; // SHA-256 of the current resume token (recovery rooms)
     this.graceUntil = null; // AWAY
     this.endedUntil = null; // ENDED
+    this.joins = { tokens: limits.joinBurst, refilledAt: now() }; // the room's peer-join budget (Milestone 8)
   }
 
   get isRecovery() {
@@ -225,6 +238,10 @@ export class RelayRoom {
     if (this.phase === PHASE.ENDED) return refuse(conn, CLOSE.HOST_LEFT, 'host left');
     if (this.phase === PHASE.IDLE) return refuse(conn, CLOSE.NO_HOST, 'no host in this room');
     if (this.peers.size >= this.limits.maxPeersPerRoom) return refuse(conn, CLOSE.ROOM_FULL, 'room is full');
+    if (!this.takeJoin()) {
+      this.stats.joinsRateLimited += 1;
+      return refuse(conn, CLOSE.RATE_LIMITED, 'too many joins');
+    }
 
     let peerId = this.createPeerId();
     while (this.peers.has(peerId) || peerId === 'host') peerId = this.createPeerId();
@@ -370,9 +387,14 @@ export class RelayRoom {
   }
 
   beginResume(conn) {
-    if (!this.isRecovery || this.pending.size >= this.recovery.maxPendingResumes) {
+    if (!this.isRecovery) {
       this.stats.resumesRefused += 1;
       return refuse(conn, CLOSE.RESUME_REFUSED, 'resume refused');
+    }
+    // Full: the oldest waiting socket goes (Map order is arrival order), never the newcomer.
+    while (this.pending.size >= Math.max(1, this.recovery.maxPendingResumes)) {
+      this.stats.resumesEvicted += 1;
+      this.refuseResume(this.pending.keys().next().value);
     }
     this.pending.set(conn, this.now() + this.recovery.resumeHandshakeMs);
     this.track(conn, 'pending', null);
@@ -459,6 +481,18 @@ export class RelayRoom {
     info.refilledAt = now;
     if (info.tokens < 1) return false;
     info.tokens -= 1;
+    return true;
+  }
+
+  // The room's peer-join token bucket (Milestone 8): refills continuously, at most joinBurst.
+  takeJoin() {
+    const now = this.now();
+    const j = this.joins;
+    const elapsed = Math.max(0, now - j.refilledAt); // a clock that went backwards refills nothing
+    j.tokens = Math.min(this.limits.joinBurst, j.tokens + (elapsed / 1000) * this.limits.joinRefillPerSecond);
+    j.refilledAt = now;
+    if (j.tokens < 1) return false;
+    j.tokens -= 1;
     return true;
   }
 

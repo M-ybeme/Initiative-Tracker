@@ -159,6 +159,32 @@ refused for 15 minutes. Durations are `RELAY_RECOVERY` in `room-core.mjs` (grace
 relay stores the room's record (never the token) in Durable Object storage and ends grace with an
 alarm. Details: the session-host ADR, §6.11.
 
+## Limits (Milestone 8)
+
+Both runtimes run the same room code (`room-core.mjs`), so these hold on Node and on Cloudflare alike:
+
+| Limit | Value | Over it |
+| --- | --- | --- |
+| Text frame | 16 KiB (UTF-8 bytes) | closed 4413 `message too large` |
+| Signals per connection | burst 60, then 20/s (the host's bucket ×8) | closed 4429 |
+| Players per room | 8 connections | refused 4503 `room is full` |
+| Peer joins per room | burst 32, then one every 2 s (`RELAY_LIMITS.joinBurst`) | refused 4429 `too many joins` (players retry later) |
+| Waiting resume handshakes | 4 per room, 5 s each | the oldest waiting socket is refused (4403) |
+| `/turn-credentials` | 60 a minute per client address (`TURN_REQUEST_LIMIT`; 4096 addresses tracked) | `429 rate-limited`, `retry-after: 60` |
+
+The `/turn-credentials` limit is kept per Node process or per Worker isolate (keyed by
+`CF-Connecting-IP` on Cloudflare): it stops one client from minting credentials in a loop, not an
+account-wide quota. `LIVE_SHARE_TURN_REQUESTS_PER_MINUTE` changes it on both runtimes (an environment
+variable for Node, a Wrangler var for the Worker); the Playwright suites raise it because every browser
+there shares 127.0.0.1.
+
+Browser origins: both relays refuse a WebSocket upgrade whose `Origin` is not in the allowed list
+(403). One deliberate difference: an upgrade with **no** `Origin` header (a non-browser client, such as
+the Node test harnesses) is accepted by the Node relay and refused by the Worker. Browsers always send
+`Origin`, and a non-browser client can claim any `Origin` anyway, so this is not a security boundary.
+
+Relay diagnostics count `joinsRateLimited` and `resumesEvicted` alongside the existing counters.
+
 ## Running locally
 
 ```bash
@@ -204,6 +230,23 @@ page that can't get TURN credentials still connects directly.
 Playwright's global setup (`tests/helpers/live-share-turn-server.js`) starts a small TURN server
 (`node-turn`, loopback only, UDP port 3479) with credentials made up fresh for each run, and starts the
 Node relay with the same values as `DEV_TURN_*`, so no test needs Cloudflare or the internet.
+
+The helper corrects three `node-turn` 0.0.6 defects that real TURN servers (coturn, Cloudflare) don't
+have. Until Milestone 8 they made every relayed browser link die about 40 s after it was set up, so
+long-running TURN tests and TURN measurements taken before then are not valid:
+
+1. Its ChannelBind success response had no MESSAGE-INTEGRITY. Chrome ignored it, retransmitted the
+   ChannelBind until the STUN transaction timed out (about 39.75 s), then tore the relayed connection
+   down.
+2. It never relayed ChannelData sent by the client (only Send indications), so once a ChannelBind did
+   succeed the client's data went nowhere. The helper forwards it.
+3. Its Refresh handler read two fields the server never sets, so a Refresh that keeps the allocation
+   computed a NaN lifetime and deleted it at once.
+
+`tests/unit/live-share-test-turn-server.test.js` drives the helper with a minimal TURN client
+(ChannelBind with a verified MESSAGE-INTEGRITY, ChannelData both ways, Refresh with and without a
+lifetime), and the Milestone 8 browser spec keeps an idle forced-TURN link up for more than 90 s. No
+production relay code changed because of these defects.
 
 Playwright starts the Node relay on port 8788 itself. To run the same browser spec against another
 relay (for example `wrangler dev`, or the deployed Worker), set `LIVE_SHARE_TEST_RELAY`:
@@ -286,8 +329,10 @@ page (host: each time a player joins; player: before joining the room)
 ### When TURN is unavailable
 
 If the credential request fails, times out (5 s), is refused or returns anything unusable, the page
-says **"TURN unavailable; direct connections may still work."** and connects STUN-only. A relay with no
-TURN source answers `503 turn-not-configured` and the page says so. Neither stops a room from being
+says **"TURN unavailable; direct connections may still work."** and connects STUN-only. Over the
+request limit (`429`), it says "TURN unavailable for now (too many credential requests from this
+network); direct connections may still work." A relay with no TURN source answers
+`503 turn-not-configured` and the page says so. Neither stops a room from being
 created or joined; only networks that need a relay will fail, with the usual ICE diagnosis.
 
 ### Setting up Cloudflare TURN (production)
@@ -319,7 +364,8 @@ within 4 hours regardless).
 
 **Abuse note:** the Origin check keeps other websites' pages from requesting credentials, but a
 non-browser client can send any Origin, so anyone could mint short-lived credentials and relay traffic
-at the project's expense. Rate limiting and tying credentials to a live room are Milestone 8 work.
+at the project's expense. Since Milestone 8 the route is rate limited per client address (see
+[Limits](#limits-milestone-8)); credentials are still not tied to a live room.
 
 ### Local development
 

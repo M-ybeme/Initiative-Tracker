@@ -28,6 +28,12 @@
  */
 import { DEFAULT_ICE_SERVERS } from './config.js';
 import { hasTurnServer } from './ice-config.js';
+
+// Milestone 8: remote ICE candidates one link accepts. A browser gathers a handful per network
+// interface (the README's phone-over-5G check: 9), so this is several times any real connection; the
+// relay's rate limit bounds how fast they come, this bounds how many a link ever queues or applies.
+// More are dropped and counted (candidates.remoteDropped), never queued; ICE carries on with the rest.
+export const MAX_REMOTE_CANDIDATES = 128;
 import { describeSignal, candidateSignal, parseSignalData } from './protocol.js';
 
 export const DATA_CHANNEL_LABEL = 'live-share';
@@ -52,6 +58,10 @@ export class PeerLink {
     this.pendingCandidates = [];
     this.closed = false;
     this.opened = false;
+    // Milestone 8: how long this link took to open (start() to channel open), for diagnosing slow
+    // TURN fallback. One number, not a history.
+    this.startedAt = null;
+    this.connectMs = null;
     this.failure = null;
     this.stage = 'new'; // new -> offered/answered -> connected
     this.turnConfigured = hasTurnServer(iceServers);
@@ -65,6 +75,7 @@ export class PeerLink {
       remoteQueued: 0,
       remoteApplied: 0,
       remoteApplyErrors: 0,
+      remoteDropped: 0, // over MAX_REMOTE_CANDIDATES (Milestone 8)
       remoteTypes: {},
       lastError: null,
     };
@@ -85,6 +96,12 @@ export class PeerLink {
     };
     this.pc.onconnectionstatechange = () => {
       if (this.pc.connectionState === 'connected') this.readSelectedCandidates();
+      // Milestone 8: Chromium can report a dead transport only here (ICE consent lost: connectionState
+      // "failed" while iceConnectionState stays "disconnected"); the data channel may still read "open".
+      // Without this the link was never declared failed and nothing recovered.
+      if (this.pc.connectionState === 'failed') {
+        this.fail('ice', 'Connection failed: the network path between the two browsers stopped working.');
+      }
       report();
     };
     if (role === 'player') {
@@ -133,6 +150,7 @@ export class PeerLink {
 
   /** Begin negotiating. The host sends the offer; the player waits for it. */
   async start() {
+    this.startedAt = Date.now();
     this.timer = setTimeout(() => this.onConnectTimeout(), this.connectTimeoutMs);
     if (this.role !== 'host') return;
     this.attachChannel(this.pc.createDataChannel(DATA_CHANNEL_LABEL, { ordered: true }));
@@ -173,6 +191,10 @@ export class PeerLink {
         for (const candidate of queued) await this.addCandidate(candidate);
       } else {
         const c = this.candidates;
+        if (c.remoteReceived >= MAX_REMOTE_CANDIDATES) {
+          c.remoteDropped += 1;
+          return;
+        }
         c.remoteReceived += 1;
         const type = candidateType(signal.candidate.candidate);
         c.remoteTypes[type] = (c.remoteTypes[type] || 0) + 1;
@@ -207,6 +229,7 @@ export class PeerLink {
     this.channel = channel;
     channel.onopen = () => {
       this.opened = true;
+      if (this.startedAt !== null) this.connectMs = Date.now() - this.startedAt;
       this.stage = 'connected';
       clearTimeout(this.timer);
       this.emitDiagnostics();
@@ -344,6 +367,7 @@ export class PeerLink {
         remoteTypes: { ...this.candidates.remoteTypes },
         remotePending: this.pendingCandidates.length,
       },
+      connectMs: this.connectMs,
       failure: this.failure,
       lastProtocolError: this.lastProtocolError || null,
     };

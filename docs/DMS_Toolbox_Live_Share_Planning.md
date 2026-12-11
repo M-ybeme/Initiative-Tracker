@@ -130,7 +130,7 @@ No Live Share behavior changed.
 - **Closing or reloading the Battle Map** leaves the room, the players and the published map intact. Reopening it offers the same saved map: no new revision, no asset copied again.
 - **Duplicate tabs:** two Battle Map tabs follow the 5A.3 role rule, and an inactive tab's save doesn't reach players. "Publish from this tab" claims the role and shares that tab's saved map.
 - **Unchanged:** the player wire format (v0) and the relay (one player).
-- **Large transfers:** the transfer delay seen in 5A.1 / 5A.3 also shows on the real path (a token save during an 11.7 MB transfer reached the player after 3.7–5.6 s), with no data loss. It is deferred to Milestone 8.
+- **Large transfers:** the transfer delay seen in 5A.1 / 5A.3 also shows on the real path (a token save during an 11.7 MB transfer reached the player after 3.7–5.6 s), with no data loss. It was deferred to Milestone 8, which located it (session-host ADR §6.15): the delay is entirely in the WebRTC transport on the same-machine (loopback) direct path, where Chrome's sends are refused by the operating system and SCTP waits for retransmissions; the app adds nothing, and on every TURN path measured the same save arrived 4–250 ms after it was sent.
 
 **Milestone 5B.1, the admission model and player protocol-v1 foundation (implemented 2026-10-03, released in 2.3.35; in the product path since 5B.2, 2.3.36):** details in [live-share-session-host-architecture.md](live-share-session-host-architecture.md) §6.3.
 - **The admission model:** the host-authoritative room model, in the session page's memory only.
@@ -194,7 +194,7 @@ No Live Share behavior changed.
 - **A second Live Share tab** shows only "Live Share is already open in another tab of this browser. Switch to that tab…". Browsers can't reliably focus an unrelated tab, so it gives directions rather than a Focus button.
 - **The Battle Map panel** stays small: whether Live Share runs, how many players joined, whether this tab shares, whether players have the last save, and a note when there are unsaved edits ("they stay private until you save"). It has no room controls. **Open Live Share** focuses the Live Share tab when it can reach it. When it can't (tabs opened separately) and the session host's Web Lock says one is open, it opens no second tab and says where Live Share is.
 - **Unchanged:** admission, protocol v1, the relay, the player page and its URL (decided: the public page names come with the site navigation entry in Milestone 9, §30).
-- **Milestone 5 is complete** (5A, 5B, 5C): its exit holds. The Safari hidden-tab check is still pending (ADR §9). Live Share is still not linked from the site (Milestone 9).
+- **Milestone 5 is complete** (5A, 5B, 5C): its exit holds. The Safari hidden-tab check is still pending (ADR §9). Live Share was not linked from the site until 2.4.0, when the Battle Map gained a **Live Share** button (pulled forward from Milestone 9; see the Milestone 8 outcome).
 
 **Milestone 6, player map pings (implemented 2026-12-02; not yet released):** details in [live-share-session-host-architecture.md](live-share-session-host-architecture.md) §6.7.
 - **A click or tap on the map** (a press that doesn't pan or pinch: the 5 px tap seam) asks the host to ping that point. Players stay otherwise read-only.
@@ -1319,7 +1319,7 @@ TURN credentials:
 
 - the long-lived TURN key stays server-side, in Wrangler secrets, and is never embedded in the public static application,
 - the relay Worker's `GET /turn-credentials` route (origin-restricted, not cached) issues short-lived credentials (4 hours) for each connection attempt; pages hold them in memory only and never show them in diagnostics,
-- still to do (Milestone 8): rate limiting that route and monitoring TURN usage.
+- Milestone 8 rate-limits that route per client address (60 a minute; relay README "Limits"). Monitoring TURN usage is still to do.
 
 ~~This is not designed in detail until after the networking proof of concept.~~ Details: `relay/README.md`.
 
@@ -1447,7 +1447,7 @@ Universal remote-network reliability is not required before TURN exists. Failure
 - TURN was pulled forward from Milestone 8 because the real 5G path needed it. It is a fallback only: ICE keeps transport policy "all", a direct path wins whenever one works, and TURN is used only when none does.
 - Diagnostics separate signaling, ICE, data-channel and negotiation failures, count every ICE candidate step, and report a browser that gathers no candidates at all. During testing the developer's normal Chrome profile gathered zero candidates (WebRTC blocked in that profile by an extension or setting); that was an environment issue, not an application defect, and is now reported as "WebRTC blocked in this browser".
 
-Remaining networking work stays in its milestones: connection-attempt and credential rate limits (Milestone 8), room lifetime and reconnect (Milestone 7), and admission (Milestone 5).
+Remaining networking work stays in its milestones: connection-attempt and credential rate limits (Milestone 8, done: session-host ADR §6.15), room lifetime and reconnect (Milestone 7), and admission (Milestone 5).
 
 ## Milestone 1 — Battle Map Share-State Seam
 
@@ -1874,11 +1874,24 @@ Progress (Milestone 7 is in progress, not complete):
 
 Exit: typical home, mobile and remote-table setups connect consistently.
 
+**Outcome (2026-12-11; session-host ADR §6.15, relay README "Limits"):**
+- **Limits:** a per-room peer-join bucket (32, then one every 2 s), resume handshakes that evict their oldest waiting socket, `/turn-credentials` at 60 a minute per client address (`429`, `retry-after: 60`), the Node relay refusing disallowed browser origins like the Worker, and at most 128 remote ICE candidates per peer link. Everything else remotely influenced was already bounded; each bound is tested at its boundary.
+- **Fixed:** a dead relayed connection that Chromium reports only as `connectionState: "failed"` now ends the peer link, so the player reconnects instead of waiting forever; host recovery no longer recomposes the background; a player whose DM page is away fetches fresh TURN credentials for the next link; a `429` from `/turn-credentials` is explained.
+- **Measured, not changed:** an 11.2 MiB background completes over direct WebRTC and over TURN, unshaped, at 50 Mbit/s and 20 ms, and at 10 Mbit/s and 40 ms (20–60 s); a player reconnect or a DM page reload mid-transfer converges, at the cost of one more partial background. The 2–4 s delay first seen in 5A.1 was measured on a same-machine (loopback) direct connection, in the transport, together with the operating system refusing Chrome's sends; a direct connection between two machines has not been measured. Documented rather than changed.
+- **Responsiveness (T2, split in review on 2026-12-11):** (a) the app hands saves and pings to the data channel within 10 ms (measured 0–4 ms on both pages), with asset data ahead of them bounded by one budget plus one chunk; (b) on the healthy TURN paths measured, saves and pings arrived within about a second during a transfer; (c) on the degraded reference link (case 6) ping round trips were 553–829 ms median and 1336 ms worst during a transfer, about 183 ms idle, every ping delivered: ordered-stream head-of-line blocking behind the bounded backlog, not app queueing. T2(c) is descriptive, with no numeric limit.
+- **Degraded reference link (case 6):** forced TURN, each browser's leg at 10 Mbit/s, 40 ms and seeded random 1% loss (about 80–90 ms and 2% end to end). The bounds (map usable within 10 s, background within 300 s, no spontaneous reconnect, no duplicate chunk, no stall) were agreed in review after the first case-6 measurements, not before; three runs met them (map 5.7–7.0 s, background 229–242 s, saves 125–464 ms).
+- **Chronology:** no numbered thresholds existed when profiling began. T1–T5 were first written after the corrected-harness measurements (and at first wrongly labelled "defined before deciding"), then T2 and T3 were corrected in review; ADR §6.15 records the sequence, including the 240 s test timeout that case 6 first exceeded.
+- **Live Share is reachable (2.4.0, pulled forward from Milestone 9):** the Battle Map's **Live Share** button, next to Save, opens the existing Live Share page (`live-share.html`) in a new tab or focuses it, and never opens a second one while one is open. Milestone 9 still owns the site-wide navigation entry, the public page names and the experimental framing.
+- **Exit criteria:** all 19 Milestone 8 exit criteria pass under the thresholds as corrected in review (ADR §6.15). The planning exit above ("typical home, mobile and remote-table setups connect consistently") is met only as far as it was tested: Chromium on one Windows machine over direct and TURN paths, both relay runtimes; real mobile, Safari and two-machine validation were not performed.
+- **Test infrastructure:** the local `node-turn` server had three defects that killed every relayed browser link after about 40 s; they are corrected in the test helper (relay README), and all TURN measurements were retaken.
+- **Not adopted** (no measurement called for them): resumable or tiled transfers, delta backgrounds, extra data channels, server-hosted assets, server-authoritative state, a WebSocket fallback.
+- **Not covered:** Safari, iOS, Android and real mobile networks (the Milestone 7 manual validation is still open), Firefox beyond Milestone 7D, and any two-machine measurement. Monitoring TURN usage is still to do.
+
 ## Milestone 9 — Experimental Release
 
 Ship behind an experimental flag with documentation (including the ~~fog trust model~~ composited-background fog privacy model (§13.2) and a privacy explanation) and a troubleshooting guide. Use it at real tables and collect failure reports before expanding scope.
 
-Also part of it (from 5C): the entry to Live Share in the site navigation (the Battle Map's panel appears only once a Live Share page is open), and the public names of the Live Share pages (the player page is still `liveshare-dev.html`).
+Also part of it (from 5C): the entry to Live Share in the site navigation, and the public names of the Live Share pages (the player page is still `liveshare-dev.html`).
 
 ## Milestone 10 — Stable V1
 
@@ -2081,7 +2094,7 @@ Battle Map Live Share is stable when, after network hardening (Milestone 8), it 
 Intentionally unresolved until the relevant milestone:
 
 - ~~**Signaling provider**~~ — decided in Milestone 0: Cloudflare Workers + Durable Objects (one Durable Object per room), with a local Node relay speaking the same protocol for development and tests.
-- ~~**TURN provider and credential mechanism**~~ — decided in Milestone 0 (earlier than planned, because a real mobile-data path needed it): Cloudflare Realtime TURN. The relay Worker's `/turn-credentials` route mints 4-hour credentials from a TURN key held in Wrangler secrets. Rate limiting that route remains Milestone 8 work.
+- ~~**TURN provider and credential mechanism**~~ — decided in Milestone 0 (earlier than planned, because a real mobile-data path needed it): Cloudflare Realtime TURN. The relay Worker's `/turn-credentials` route mints 4-hour credentials from a TURN key held in Wrangler secrets. Milestone 8 rate-limits that route per client address.
 - ~~**Fog encoding/compression** — image format, resolution, whether painted fog and fog shapes are combined or sent separately (Milestone 4).~~ Superseded on 2026-09-29: fog is baked into the player-visible background, so painted fog and fog shapes are always combined, and the question becomes background encoding (next item).
 - ~~**Background encoding and limits**~~ — decided in Milestone 3 from the benchmark: WebP quality 0.85 with PNG fallback; 8192 px per side, 16.7 M pixels, 16 MiB. ~~recomposition debounced at 250 ms with a 1 s maximum wait. Still to tune with real maps and devices (Milestone 4).~~ Since 2.3.27 the Battle Map composites once per published save, so the debounce no longer applies. The settings are revisited only if Milestone 4 profiling shows a need.
 - ~~**Asset caching strategy** — whether and how to hash/cache assets across reconnects (after Milestone 3).~~ Partly decided on 2026-09-29: content-derived asset ids and a session-scoped player cache with deduplication (Milestone 3, §15.4). ~~Still open: the hash and id format~~ Decided in Milestone 3: the id is the hex SHA-256 of the encoded bytes. **Persistence beyond a session stays deferred** unless Milestone 4 measurements justify revisiting it. *(They didn't: Milestone 4 found no need, 2026-10-01.)*
@@ -2096,7 +2109,7 @@ Intentionally unresolved until the relevant milestone:
   - Profiling and the real-device check found no Live Share bottleneck, so whole-background transfer is kept.
   - Any of these would be reconsidered only after an observed real-world problem.
 - **Snapshot throttle interval** — 100 ms in Milestone 2 (`SNAPSHOT_INTERVAL_MS`), to be tuned with real use.
-- **Payload and asset size limits** — maximum ~~map image,~~ background composite, custom token image and message sizes (Milestones 3 and 8). The structured-message limit is already 240 KB (Milestone 2). The background and token-image limits were set in Milestone 3: 16 MiB per background, and 512 px and 1 MiB per token image. Remaining work is relay- and host-side abuse limits (Milestone 8).
+- **Payload and asset size limits** — maximum ~~map image,~~ background composite, custom token image and message sizes (Milestones 3 and 8). The structured-message limit is already 240 KB (Milestone 2). The background and token-image limits were set in Milestone 3: 16 MiB per background, and 512 px and 1 MiB per token image. Milestone 8 added the remaining relay- and host-side abuse limits (relay README "Limits", session-host ADR §6.15).
 - ~~**Seat-session credential generation**~~ — decided in 5B.1: 32 bytes from Web Crypto `getRandomValues`, base64url (43 characters), no dependency (ADR §6.3).
 - ~~**Share-state seam mechanism**~~ — decided in Milestone 1: change detection by value. The seam recomputes the allowlisted projection at three existing funnels (each rendered frame, `setDirty()`, `save()`) and signals only when the player-visible content differs, instead of adding a notifier call to each of the ~40 mutation sites. *Changed in 2.3.27: the seam's source is the Battle Map's published (saved) state, and it is checked when a save is published.*
 - ~~**Host grace period and room lifetime**~~ — decided in 7B: a 60 s host grace for opted-in recovery rooms, then expiry (players get 4408); an ended or expired room leaves a 15-minute tombstone so its id can't be reused.

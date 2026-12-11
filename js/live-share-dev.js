@@ -41,7 +41,7 @@ import { buildJoinUrl, readRoomIdFromHash } from './modules/live-share/room-id.j
 import { SignalingClient } from './modules/live-share/signaling-client.js';
 import { PeerLink } from './modules/live-share/peer-link.js';
 import { HostSession } from './modules/live-share/host-session.js';
-import { resolveIceServers } from './modules/live-share/ice-config.js';
+import { resolveIceServers, hasTurnServer } from './modules/live-share/ice-config.js';
 import { encodeHello, parseChannelMessage } from './modules/live-share/protocol.js';
 import { PROTOCOL_V1, parseHostMessage, encode } from './modules/live-share/protocol-v1.js';
 import { encodeAssetRequest } from './modules/live-share/asset-protocol.js';
@@ -830,7 +830,7 @@ function initPlayer(roomId) {
     const live = () => myGen === gen && !ended;
     // TURN credentials first: once the relay says "welcome" the host's offer follows at once, so the
     // peer connection must be ready to take it.
-    const iceServers = await prepareIceServers();
+    let iceServers = await prepareIceServers();
     if (!live()) return;
 
     const sig = new SignalingClient({ relayUrl, roomId, role: 'peer' });
@@ -898,6 +898,15 @@ function initPlayer(roomId) {
       held = [];
       clearPings();
       markMapDisconnected();
+      // Milestone 8: TURN credentials last TURN_CREDENTIAL_TTL_SECONDS (4 h). This relay connection may
+      // be older than that, and the host's new offer will use a new peer link: fetch fresh ones now,
+      // while the DM's page comes back. They replace the old ones only if they include TURN, so a
+      // failed fetch never turns a working relay path into STUN-only.
+      resolveIceServers({ relayUrl }).then(({ iceServers: fresh, turn }) => {
+        if (!live() || signaling !== sig || !hasTurnServer(fresh)) return;
+        iceServers = fresh;
+        showTurn(turn);
+      });
       adoptable = {
         gen: myGen,
         attach: (t) => {

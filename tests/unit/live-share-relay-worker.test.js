@@ -11,6 +11,7 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import * as workerModule from '../../relay/cloudflare/worker.mjs';
 import { CLOSE, RELAY_RECOVERY, DURABLE_RECORD_KEY as RECORD_KEY, resumeVerifier } from '../../relay/room-core.mjs';
+import { turnRequestLimitFrom, TURN_REQUEST_LIMIT } from '../../relay/turn-credentials.mjs';
 
 const { default: worker, RelayRoomObject } = workerModule;
 
@@ -372,5 +373,70 @@ describe('Cloudflare relay Worker entry', () => {
   it('the Worker refuses a malformed mode before reaching a room', async () => {
     const res = await worker.fetch(new Request(`https://relay.test/rooms/${ROOM}?role=peer&recover=1`, { headers: { Upgrade: 'websocket' } }), {});
     expect(res.status).toBe(404);
+  });
+  // Milestone 8 parity: the same Origin rule as the Node relay for browsers (the Worker also refuses
+  // an upgrade with no Origin at all: the one documented difference, see node-relay.mjs).
+  it('refuses an upgrade from an origin that is not allowed, or with no Origin, before reaching a room (M8 parity)', async () => {
+    const env = { ALLOWED_ORIGINS: 'http://localhost:3100', ROOMS: { idFromName: () => { throw new Error('reached a room'); } } };
+    for (const headers of [{ Upgrade: 'websocket', Origin: 'https://evil.example' }, { Upgrade: 'websocket' }]) {
+      const res = await worker.fetch(new Request(`https://relay.test/rooms/${ROOM}?role=host`, { headers }), env);
+      expect(res.status).toBe(403);
+    }
+  });
+
+  it('limits /turn-credentials per CF-Connecting-IP with the shared limiter (60 a minute; M8 parity)', async () => {
+    const env = { ALLOWED_ORIGINS: 'http://localhost:3100', DEV_TURN_URLS: 'turn:127.0.0.1:3479', DEV_TURN_USERNAME: 'dev', DEV_TURN_CREDENTIAL: 'devpass' };
+    const ask = (ip) => worker.fetch(new Request('https://relay.test/turn-credentials', { headers: { Origin: 'http://localhost:3100', 'CF-Connecting-IP': ip } }), env);
+    const statuses = [];
+    for (let i = 0; i < 61; i++) statuses.push((await ask('192.0.2.10')).status);
+    expect(statuses.slice(0, 60).every((s) => s === 200)).toBe(true);
+    expect(statuses[60]).toBe(429);
+    expect((await ask('192.0.2.11')).status).toBe(200);
+  });
+
+  it('LIVE_SHARE_TURN_REQUESTS_PER_MINUTE sets the limit, as for the Node relay; anything not a positive integer keeps 60', async () => {
+    const base = { ALLOWED_ORIGINS: 'http://localhost:3100', DEV_TURN_URLS: 'turn:127.0.0.1:3479', DEV_TURN_USERNAME: 'dev', DEV_TURN_CREDENTIAL: 'devpass' };
+    const ask = (env, ip) => worker.fetch(new Request('https://relay.test/turn-credentials', { headers: { Origin: 'http://localhost:3100', 'CF-Connecting-IP': ip } }), env);
+    const low = { ...base, LIVE_SHARE_TURN_REQUESTS_PER_MINUTE: '3' };
+    const statuses = [];
+    for (let i = 0; i < 4; i++) statuses.push((await ask(low, '192.0.2.20')).status);
+    expect(statuses).toEqual([200, 200, 200, 429]);
+    expect(turnRequestLimitFrom('3').limit).toBe(3);
+    for (const bad of [undefined, '', '0', '-5', '1.5', 'many', '1e400']) expect(turnRequestLimitFrom(bad)).toBe(TURN_REQUEST_LIMIT);
+  });
+});
+
+describe('Cloudflare relay Durable Object: Milestone 8 limits (shared room-core, parity with the Node relay)', () => {
+  it('peer-join churn is refused with RATE_LIMITED after the room budget; the host and a healthy peer are unaffected', async () => {
+    const storage = fakeStorage();
+    const clock = { t: 1000 };
+    const obj = await newObject(storage, clock);
+    const host = await connect(obj, 'host', 'recover');
+    const healthy = await connect(obj, 'peer');
+    for (let i = 0; i < 31; i++) await drop(obj, await connect(obj, 'peer')); // joins 2..32
+    const over = await connect(obj, 'peer');
+    expect(over.closed).toEqual({ code: CLOSE.RATE_LIMITED, reason: 'too many joins' });
+    expect(obj.stats.joinsRateLimited).toBe(1);
+    expect(host.closed).toBeNull();
+    expect(healthy.closed).toBeNull();
+    clock.t += 2000; // one join back
+    expect((await connect(obj, 'peer')).closed).toBeNull();
+  });
+
+  it('a full set of waiting resume sockets evicts the oldest; the real host still resumes', async () => {
+    const storage = fakeStorage();
+    const clock = { t: 1000 };
+    const obj = await newObject(storage, clock);
+    const host = await connect(obj, 'host', 'recover');
+    const { resumeToken } = host.sent[0];
+    await drop(obj, host);
+    const squatters = [];
+    for (let i = 0; i < RELAY_RECOVERY.maxPendingResumes + 2; i++) squatters.push(await connect(obj, 'host', 'resume'));
+    expect(squatters.slice(0, 2).every((s) => s.closed && s.closed.code === CLOSE.RESUME_REFUSED)).toBe(true);
+    expect(obj.room.pending.size).toBe(RELAY_RECOVERY.maxPendingResumes);
+    const real = await connect(obj, 'host', 'resume');
+    await say(obj, real, { type: 'resume', token: resumeToken });
+    expect(real.types()[0]).toBe('resumed');
+    expect(real.closed).toBeNull();
   });
 });

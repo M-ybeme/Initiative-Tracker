@@ -278,3 +278,54 @@ describe('Live Share Node relay', () => {
     host.close();
   });
 });
+
+// Milestone 8: Node relay parity with the Cloudflare Worker for browser origins and TURN requests.
+describe('Live Share Node relay: Milestone 8 origin and request limits', () => {
+  const open = (url, options) =>
+    new Promise((resolve) => {
+      const ws = new WebSocket(url, options);
+      ws.on('open', () => {
+        resolve({ ok: true, ws });
+      });
+      ws.on('unexpected-response', (_req, res) => resolve({ ok: false, status: res.statusCode }));
+      ws.on('error', () => resolve({ ok: false, status: null }));
+    });
+
+  it('refuses a WebSocket upgrade from a browser origin that is not allowed (403), as the Worker does', async () => {
+    const room = generateRoomId();
+    const evil = await open(`${relayUrl}/rooms/${room}?role=host`, { origin: 'https://evil.example' });
+    expect(evil).toEqual({ ok: false, status: 403 });
+    const lookalike = await open(`${relayUrl}/rooms/${room}?role=host`, { origin: 'http://localhost:3100.evil.example' });
+    expect(lookalike).toEqual({ ok: false, status: 403 });
+    expect(relay.rooms.has(room)).toBe(false); // refused before any room state exists
+    const allowed = await open(`${relayUrl}/rooms/${room}?role=host`, { origin: 'http://localhost:3100' });
+    expect(allowed.ok).toBe(true);
+    allowed.ws.close();
+  });
+
+  it('accepts an upgrade with no Origin header (non-browser clients: the one documented difference)', async () => {
+    const result = await open(`${relayUrl}/rooms/${generateRoomId()}?role=host`);
+    expect(result.ok).toBe(true);
+    result.ws.close();
+  });
+
+  it('limits /turn-credentials per client address: 429 after the limit, other relays unaffected', async () => {
+    const r = await startRelay({
+      port: 0,
+      host: '127.0.0.1',
+      turnEnv: { DEV_TURN_URLS: 'turn:127.0.0.1:3479', DEV_TURN_USERNAME: 'dev', DEV_TURN_CREDENTIAL: 'devpass' },
+      turnRequestLimit: { limit: 3, windowMs: 60000, maxClients: 16 },
+    });
+    try {
+      const url = `http://127.0.0.1:${r.port}/turn-credentials`;
+      const statuses = [];
+      for (let i = 0; i < 4; i++) statuses.push((await fetch(url, { headers: { Origin: 'http://localhost:3100' } })).status);
+      expect(statuses).toEqual([200, 200, 200, 429]);
+      const res = await fetch(url, { headers: { Origin: 'http://localhost:3100' } });
+      expect(res.headers.get('retry-after')).toBe('60');
+      expect(await res.text()).not.toContain('devpass');
+    } finally {
+      await r.close();
+    }
+  });
+});

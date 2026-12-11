@@ -282,3 +282,84 @@ describe('relay request parsing', () => {
     expect(CLIENT_ROOM_ID_PATTERN.source).toBe(ROOM_ID_PATTERN.source);
   });
 });
+
+// Milestone 8: a room's peer-join budget. Every accepted join costs the host a TURN fetch, an
+// RTCPeerConnection and an offer, so connect/disconnect loops are bounded per room.
+describe('relay room: peer-join budget (Milestone 8)', () => {
+  const peerJoinLoop = (room, n) => {
+    const results = [];
+    for (let i = 0; i < n; i++) {
+      const c = fakeConn();
+      results.push({ ok: room.join(c, 'peer'), c });
+      room.leave(c); // connect and disconnect at once: the churn being bounded
+    }
+    return results;
+  };
+
+  it('default budget: a full table plus a round of reconnects (8 + 8 + 16 spare), then 1 join per 2 s', () => {
+    expect(RELAY_LIMITS.joinBurst).toBe(32);
+    expect(RELAY_LIMITS.joinRefillPerSecond).toBe(0.5);
+  });
+
+  it('exact boundary: limit - 1 and limit joins pass, limit + 1 is refused with RATE_LIMITED; healthy peers stay', () => {
+    let now = 0;
+    const room = roomWithIds({ now: () => now });
+    const host = fakeConn();
+    room.join(host, 'host');
+    const healthy = fakeConn();
+    expect(room.join(healthy, 'peer')).toBe(true); // join 1
+    const churn = peerJoinLoop(room, RELAY_LIMITS.joinBurst - 2); // joins 2 .. limit - 1
+    expect(churn.every((r) => r.ok)).toBe(true);
+    const last = fakeConn();
+    expect(room.join(last, 'peer')).toBe(true); // join = limit
+    const over = fakeConn();
+    const hostFrames = host.sent.length;
+    expect(room.join(over, 'peer')).toBe(false); // limit + 1
+    expect(over.closed).toEqual({ code: CLOSE.RATE_LIMITED, reason: 'too many joins' });
+    expect(over.sent).toEqual([]);
+    expect(host.sent.length).toBe(hostFrames); // the host hears nothing of a refused join
+    expect(room.stats.joinsRateLimited).toBe(1);
+    expect(healthy.closed).toBeNull();
+    expect(last.closed).toBeNull();
+    expect(host.closed).toBeNull();
+    // Healthy connections keep signalling.
+    room.receive(healthy, JSON.stringify({ type: 'signal', data: candidate }));
+    expect(host.last()).toMatchObject({ type: 'signal', from: healthy.sent[0].peerId });
+    // Refill: 1 token per 2 s, never more than the burst.
+    now = 1999;
+    expect(room.join(fakeConn(), 'peer')).toBe(false);
+    now = 2000;
+    expect(room.join(fakeConn(), 'peer')).toBe(true);
+    expect(room.join(fakeConn(), 'peer')).toBe(false);
+    now = 10 * 60 * 1000;
+    const after = peerJoinLoop(room, RELAY_LIMITS.joinBurst + 1);
+    expect(after.filter((r) => r.ok).length).toBe(RELAY_LIMITS.joinBurst); // a full bucket again, never more
+  });
+
+  it('refusals for a full room or no host spend nothing; the budget is per room', () => {
+    const limits = { ...RELAY_LIMITS, joinBurst: 2, maxPeersPerRoom: 1 };
+    const room = roomWithIds({ now: () => 0, limits });
+    room.join(fakeConn(), 'host');
+    expect(room.join(fakeConn(), 'peer')).toBe(true); // 1 token left
+    for (let i = 0; i < 5; i++) expect(room.join(fakeConn(), 'peer')).toBe(false); // full: ROOM_FULL
+    expect(room.stats.joinsRateLimited).toBe(0);
+    const empty = roomWithIds({ now: () => 0, limits });
+    for (let i = 0; i < 5; i++) expect(empty.join(fakeConn(), 'peer')).toBe(false); // NO_HOST
+    // Another room's churn is not this room's problem.
+    const a = roomWithIds({ now: () => 0, limits: { ...RELAY_LIMITS, joinBurst: 2 } });
+    const b = roomWithIds({ now: () => 0, limits: { ...RELAY_LIMITS, joinBurst: 2 } });
+    a.join(fakeConn(), 'host');
+    b.join(fakeConn(), 'host');
+    expect(peerJoinLoop(a, 3).map((r) => r.ok)).toEqual([true, true, false]);
+    expect(peerJoinLoop(b, 2).map((r) => r.ok)).toEqual([true, true]);
+  });
+
+  it('a clock that goes backwards refills nothing', () => {
+    let now = 5000;
+    const room = roomWithIds({ now: () => now, limits: { ...RELAY_LIMITS, joinBurst: 1 } });
+    room.join(fakeConn(), 'host');
+    expect(peerJoinLoop(room, 1)[0].ok).toBe(true);
+    now = 0;
+    expect(room.join(fakeConn(), 'peer')).toBe(false);
+  });
+});

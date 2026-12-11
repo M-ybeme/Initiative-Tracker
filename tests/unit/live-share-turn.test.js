@@ -6,6 +6,8 @@ import {
   sanitizeTurnServers,
   isAllowedOrigin,
   TURN_CREDENTIAL_TTL_SECONDS,
+  TURN_REQUEST_LIMIT,
+  createRequestLimiter,
 } from '../../relay/turn-credentials.mjs';
 import {
   resolveIceServers,
@@ -13,6 +15,7 @@ import {
   turnCredentialsUrl,
   hasTurnServer,
   TURN_UNAVAILABLE_MESSAGE,
+  TURN_RATE_LIMITED_MESSAGE,
 } from '../../js/modules/live-share/ice-config.js';
 import { DEFAULT_ICE_SERVERS } from '../../js/modules/live-share/config.js';
 import { DEV_ALLOWED_ORIGINS } from '../../relay/node-relay.mjs';
@@ -166,6 +169,58 @@ describe('TURN credential endpoint (relay/turn-credentials.mjs, shared by both r
   });
 });
 
+// Milestone 8: one client can't mint credentials without limit (each Cloudflare answer is an API call).
+describe('TURN credential request limit (Milestone 8)', () => {
+  const limited = (opts) => createRequestLimiter({ ...TURN_REQUEST_LIMIT, ...opts });
+
+  it('default: 60 a minute per client address, at most 4096 addresses tracked', () => {
+    expect(TURN_REQUEST_LIMIT).toEqual({ limit: 60, windowMs: 60000, maxClients: 4096 });
+  });
+
+  it('exact boundary per client: limit - 1 and limit pass, limit + 1 is refused until the window ends', () => {
+    let t = 1000;
+    const l = limited({ now: () => t });
+    for (let i = 0; i < TURN_REQUEST_LIMIT.limit - 1; i++) expect(l.take('a')).toBe(true);
+    expect(l.take('a')).toBe(true); // limit
+    expect(l.take('a')).toBe(false); // limit + 1
+    expect(l.take('b')).toBe(true); // another client is unaffected
+    t += TURN_REQUEST_LIMIT.windowMs - 1;
+    expect(l.take('a')).toBe(false);
+    t += 1;
+    expect(l.take('a')).toBe(true); // a new window
+    t -= 5000; // a clock that went backwards ends the window rather than stretching it
+    expect(l.take('a')).toBe(true);
+  });
+
+  it('tracks at most maxClients keys, forgetting the oldest window first', () => {
+    const l = limited({ limit: 1, maxClients: 3, now: () => 0 });
+    for (const k of ['a', 'b', 'c']) expect(l.take(k)).toBe(true);
+    expect(l.take('a')).toBe(false);
+    expect(l.take('d')).toBe(true); // 'a' (oldest) forgotten
+    expect(l.size).toBe(3);
+    expect(l.take('a')).toBe(true);
+  });
+
+  it('the endpoint answers 429 rate-limited over the limit, before the provider is asked, and never counts refusals', async () => {
+    const limiter = limited({ limit: 2, now: () => 0 });
+    const fetchImpl = fakeFetch(201, cloudflareBody());
+    const ask = (req) => handleTurnCredentialRequest({ method: 'GET', origin: SITE, clientKey: '203.0.113.7', ...req }, CF_ENV, { allowedOrigins: ORIGINS, fetchImpl, limiter, log: () => {} });
+    expect((await ask({ origin: 'https://evil.example' })).status).toBe(403); // not counted
+    expect((await ask({ method: 'POST' })).status).toBe(405); // not counted
+    expect((await ask({})).status).toBe(200);
+    expect((await ask({})).status).toBe(200);
+    const res = await ask({});
+    expect(res.status).toBe(429);
+    expect(JSON.parse(res.body)).toEqual({ error: 'rate-limited' });
+    expect(res.headers['retry-after']).toBe('60');
+    expect(res.headers['cache-control']).toBe('no-store');
+    expect(res.body).not.toContain('203.0.113.7'); // the address is a key, never echoed
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect((await ask({ clientKey: '198.51.100.1' })).status).toBe(200); // another address
+    expect((await ask({ clientKey: undefined })).status).toBe(200); // unknown addresses share one key
+  });
+});
+
 describe('browser ICE server resolution (js/modules/live-share/ice-config.js)', () => {
   const RELAY = 'wss://relay.example.workers.dev';
   const TURN = { urls: ['turn:turn.example:3478?transport=udp', 'turns:turn.example:5349?transport=tcp'], username: 'u1', credential: 'c1' };
@@ -204,6 +259,13 @@ describe('browser ICE server resolution (js/modules/live-share/ice-config.js)', 
     const result = await resolveIceServers({ relayUrl: RELAY, fetchImpl });
     expect(result.iceServers).toEqual(DEFAULT_ICE_SERVERS);
     expect(result.turn).toEqual({ configured: false, status: 'unavailable', message: TURN_UNAVAILABLE_MESSAGE });
+  });
+
+  it('a 429 (M8 request limit) falls back to STUN only and says it was rate-limited, without credentials', async () => {
+    const result = await resolveIceServers({ relayUrl: RELAY, fetchImpl: fakeFetch(429, { error: 'rate-limited' }) });
+    expect(result.iceServers).toEqual(DEFAULT_ICE_SERVERS);
+    expect(result.turn).toEqual({ configured: false, status: 'unavailable', message: TURN_RATE_LIMITED_MESSAGE });
+    expect(TURN_RATE_LIMITED_MESSAGE).not.toBe(TURN_UNAVAILABLE_MESSAGE);
   });
 
   it('gives up after the timeout and continues STUN-only', async () => {

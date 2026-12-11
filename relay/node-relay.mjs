@@ -12,12 +12,21 @@
  * DEV_TURN_URLS/DEV_TURN_USERNAME/DEV_TURN_CREDENTIAL (a local TURN server) from the environment;
  * with neither it answers 503 and browsers continue STUN-only. LIVE_SHARE_ALLOWED_ORIGINS overrides
  * the page origins it serves (default: the development origins in cloudflare/wrangler.toml).
+ *
+ * Milestone 8 parity with the Cloudflare relay:
+ *   - a WebSocket upgrade whose Origin header is not an allowed origin is refused (403), as the Worker
+ *     refuses it. One deliberate difference: an upgrade with NO Origin header (a non-browser client,
+ *     such as the Node test harnesses) is accepted here and refused by the Worker. Browsers always send
+ *     Origin, and a non-browser client can claim any Origin anyway, so this is not a security boundary.
+ *     To test from a phone on the same Wi-Fi, add the page's origin to LIVE_SHARE_ALLOWED_ORIGINS.
+ *   - `/turn-credentials` is limited per client address (turn-credentials.mjs TURN_REQUEST_LIMIT, or
+ *     LIVE_SHARE_TURN_REQUESTS_PER_MINUTE: the Playwright suite, all on one loopback address, raises it).
  */
 import http from 'node:http';
 import { pathToFileURL } from 'node:url';
 import { WebSocketServer } from 'ws';
 import { RelayRoom, RELAY_LIMITS, RELAY_RECOVERY, PHASE, createRelayStats, parseRoomRequest } from './room-core.mjs';
-import { handleTurnCredentialRequest } from './turn-credentials.mjs';
+import { handleTurnCredentialRequest, isAllowedOrigin, createRequestLimiter, TURN_REQUEST_LIMIT, turnRequestLimitFrom } from './turn-credentials.mjs';
 
 // The development origins of cloudflare/wrangler.toml's ALLOWED_ORIGINS (a unit test checks they agree).
 export const DEV_ALLOWED_ORIGINS = 'http://localhost:3000,http://localhost:3100';
@@ -35,8 +44,10 @@ export function startRelay({
   turnEnv = process.env,
   allowedOrigins = process.env.LIVE_SHARE_ALLOWED_ORIGINS || DEV_ALLOWED_ORIGINS,
   fetchImpl = globalThis.fetch,
+  turnRequestLimit = TURN_REQUEST_LIMIT,
 } = {}) {
   const rooms = new Map(); // roomId -> RelayRoom
+  const turnLimiter = createRequestLimiter({ ...turnRequestLimit, now });
   const timers = new Map(); // roomId -> timeout for the room's next deadline
   const tombstones = new Set(); // roomIds in PHASE.ENDED, oldest first
   const stats = createRelayStats();
@@ -87,9 +98,10 @@ export function startRelay({
       return res.end('ok');
     }
     if (path === '/turn-credentials') {
-      handleTurnCredentialRequest({ method: req.method, origin: req.headers.origin }, turnEnv, {
+      handleTurnCredentialRequest({ method: req.method, origin: req.headers.origin, clientKey: req.socket.remoteAddress }, turnEnv, {
         allowedOrigins,
         fetchImpl,
+        limiter: turnLimiter,
         log: (reason) => console.warn(`turn-credentials: ${reason}`),
       }).then(({ status, headers, body }) => res.writeHead(status, headers).end(body));
       return;
@@ -112,6 +124,11 @@ export function startRelay({
     }
     if (!parsed) {
       socket.end('HTTP/1.1 400 Bad Request\r\n\r\n');
+      return;
+    }
+    // Same check as the Worker's (see the header for the one deliberate difference: no Origin at all).
+    if (req.headers.origin !== undefined && !isAllowedOrigin(req.headers.origin, allowedOrigins)) {
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
       return;
     }
     wss.handleUpgrade(req, socket, head, (ws) => {
@@ -162,7 +179,8 @@ export function startRelay({
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const portArg = process.argv.indexOf('--port');
   const port = portArg > -1 ? Number(process.argv[portArg + 1]) : Number(process.env.PORT) || 8787;
-  startRelay({ port }).then(({ port: actual }) => {
+  const turnRequestLimit = turnRequestLimitFrom(process.env.LIVE_SHARE_TURN_REQUESTS_PER_MINUTE);
+  startRelay({ port, turnRequestLimit }).then(({ port: actual }) => {
     console.log(`Live Share relay listening on ws://localhost:${actual}`);
   });
 }

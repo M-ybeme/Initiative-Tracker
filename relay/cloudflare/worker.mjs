@@ -15,7 +15,14 @@
  * even if the object was evicted meanwhile: the constructor restores the record, and the alarm ends
  * the grace (or the tombstone) at the stored time. Durable Object output gates hold outgoing messages
  * until pending storage writes are confirmed, so a host never receives a token whose verifier was not
- * stored. Hibernation and connection-attempt limits remain Milestone 8.
+ * stored.
+ *
+ * Milestone 8: peer joins per room are budgeted in room-core.mjs (RELAY_LIMITS.joinBurst), the same for
+ * both runtimes. `/turn-credentials` requests are limited per client address (CF-Connecting-IP) by one
+ * limiter per isolate (turn-credentials.mjs; the LIVE_SHARE_TURN_REQUESTS_PER_MINUTE var changes the
+ * limit, as for the Node relay). Sockets stay non-hibernating: a room holds at most 1 host, 8 peers and
+ * 4 waiting resumes, and an idle legacy room keeps nothing. Account-wide connection limits are the
+ * platform's (Cloudflare), not this code's.
  *
  * `GET /turn-credentials` is a separate, stateless route (../turn-credentials.mjs): it mints
  * short-lived Cloudflare Realtime TURN credentials from the TURN_KEY_ID / TURN_KEY_API_TOKEN Wrangler
@@ -25,7 +32,21 @@ import { RelayRoom, RELAY_RECOVERY, DURABLE_RECORD_KEY as RECORD_KEY, createRela
 
 // The Worker entrypoint may export only handlers and Durable Object classes (workerd refuses to load a
 // module whose entrypoint exports anything else), so shared constants live in room-core.mjs.
-import { handleTurnCredentialRequest, isAllowedOrigin } from '../turn-credentials.mjs';
+import { handleTurnCredentialRequest, isAllowedOrigin, createRequestLimiter, turnRequestLimitFrom } from '../turn-credentials.mjs';
+
+// One per isolate (Milestone 8): bounded (TURN_REQUEST_LIMIT.maxClients keys), never logged. Made on the
+// first request, since `env` (LIVE_SHARE_TURN_REQUESTS_PER_MINUTE) is only known then; remade only if
+// that value differs (it doesn't within a deployment).
+let turnLimiter = null;
+let turnLimiterFor;
+function turnLimiterOf(env) {
+  const value = env.LIVE_SHARE_TURN_REQUESTS_PER_MINUTE;
+  if (!turnLimiter || turnLimiterFor !== value) {
+    turnLimiter = createRequestLimiter(turnRequestLimitFrom(value));
+    turnLimiterFor = value;
+  }
+  return turnLimiter;
+}
 
 export default {
   async fetch(request, env) {
@@ -35,9 +56,9 @@ export default {
     }
     if (url.pathname === '/turn-credentials') {
       const { status, headers, body } = await handleTurnCredentialRequest(
-        { method: request.method, origin: request.headers.get('Origin') },
+        { method: request.method, origin: request.headers.get('Origin'), clientKey: request.headers.get('CF-Connecting-IP') },
         env,
-        { allowedOrigins: env.ALLOWED_ORIGINS, log: (reason) => console.warn(`turn-credentials: ${reason}`) }
+        { allowedOrigins: env.ALLOWED_ORIGINS, limiter: turnLimiterOf(env), log: (reason) => console.warn(`turn-credentials: ${reason}`) }
       );
       return new Response(body, { status, headers });
     }

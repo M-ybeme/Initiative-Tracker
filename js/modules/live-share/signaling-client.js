@@ -35,7 +35,7 @@ const CLOSE_ERRORS = {
   4410: { code: 'host-left', message: 'The host ended the session.' },
   4411: { code: 'host-replaced', message: 'Another page resumed this room as its host.' },
   4413: { code: 'too-large', message: 'A message was too large for the relay.' },
-  4429: { code: 'rate-limited', message: 'Too many messages were sent to the relay.' },
+  4429: { code: 'rate-limited', message: 'Too many messages or connection attempts reached the relay. Try again in a moment.' },
   4503: { code: 'room-full', message: 'The room is full.' },
 };
 

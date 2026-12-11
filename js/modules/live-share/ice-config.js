@@ -13,6 +13,8 @@ import { DEFAULT_ICE_SERVERS } from './config.js';
 
 export const TURN_FETCH_TIMEOUT_MS = 5000;
 export const TURN_UNAVAILABLE_MESSAGE = 'TURN unavailable; direct connections may still work.';
+// Milestone 8: the relay limits credential requests per client (429).
+export const TURN_RATE_LIMITED_MESSAGE = 'TURN unavailable for now (too many credential requests from this network); direct connections may still work.';
 
 const MAX_SERVERS = 4;
 const MAX_URLS = 12;
@@ -58,7 +60,8 @@ export function hasTurnServer(iceServers) {
  * Returns `{ iceServers, turn: { configured, status, message } }`; `status` is one of
  *   available       TURN credentials fetched; the relay path is available if needed
  *   not-configured  the relay has no TURN source (typical for plain local development)
- *   unavailable     fetch failed, timed out, was refused or sent something unusable
+ *   unavailable     fetch failed, timed out, was refused (429: rate-limited, its own message) or
+ *                   sent something unusable
  * `turn` never contains credentials, so it is safe to show in diagnostics.
  */
 export async function resolveIceServers({ relayUrl, fetchImpl = globalThis.fetch, timeoutMs = TURN_FETCH_TIMEOUT_MS } = {}) {
@@ -75,6 +78,7 @@ export async function resolveIceServers({ relayUrl, fetchImpl = globalThis.fetch
       signal: controller ? controller.signal : undefined,
     });
     if (response.status === 503) return stunOnly('not-configured', 'TURN is not configured on this relay; direct connections only.');
+    if (response.status === 429) return stunOnly('unavailable', TURN_RATE_LIMITED_MESSAGE);
     if (!response.ok) return stunOnly('unavailable', TURN_UNAVAILABLE_MESSAGE);
     const parsed = parseTurnCredentials(await response.json());
     if (!parsed.ok) return stunOnly('unavailable', TURN_UNAVAILABLE_MESSAGE);

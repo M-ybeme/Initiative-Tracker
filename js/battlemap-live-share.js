@@ -28,8 +28,13 @@
  * publishes; the others save locally without updating players, and "Publish from this tab" claims the
  * role (the claimed tab then offers its last saved map, never unsaved edits).
  *
+ * The Battle Map's "Live Share" button (2.4.0, next to Save) is how a DM finds Live Share: it opens the
+ * Live Share page like "Open Live Share" below (focus it if this tab can reach it, else a new tab, never
+ * a second one while one is open). It creates no room and passes no secret; the session starts only
+ * from the Live Share page's own Start Session.
+ *
  * The small Live Share panel appears once a session page is open in this browser (or, for development,
- * with ?liveshare=1). Without one, the Battle Map behaves exactly as without Live Share. The panel only
+ * with ?liveshare=1). Without one, the Battle Map otherwise behaves exactly as without Live Share. The panel only
  * says what players get (5C): whether Live Share runs, how many players joined, whether this tab is
  * the one sharing, and whether players have the last save (unsaved edits stay private). Seats, the
  * password, the lock and ending the session are on the Live Share page, which "Open Live Share"
@@ -56,6 +61,14 @@ const REJECTION_TEXT = {
 };
 
 if (window.BattleMapLiveShare) initLiveShare(window.BattleMapLiveShare);
+
+// The always-visible entry point (2.4.0). Its note says why nothing opened (pop-ups blocked, or Live
+// Share already open in a tab this one can't reach).
+const liveShareEntry = document.getElementById('liveShareBtn');
+if (liveShareEntry) {
+  const entryNote = document.getElementById('liveShareOpenNote');
+  liveShareEntry.addEventListener('click', () => openLiveShare((text) => entryNote && (entryNote.textContent = text)));
+}
 
 function initLiveShare(seam) {
   let ui = null;

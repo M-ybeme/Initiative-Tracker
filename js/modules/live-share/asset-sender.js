@@ -58,6 +58,10 @@ export function createAssetSender({
     superseded: 0,
     refused: 0,
     queueFull: 0,
+    // Milestone 8: transfers dropped because their player left mid-way, and the highest bufferedAmount
+    // seen right after a chunk (bounded by the budget plus one chunk; a larger value is a bug).
+    cancelled: 0,
+    peakBuffered: 0,
   };
 
   function abort(peer, assetId, reason) {
@@ -98,6 +102,7 @@ export function createAssetSender({
       }
       if (!peer.link.send(encodeAssetChunk(asset.assetId, peer.active.next, asset.bytes), 'asset-chunk')) return;
       stats.bytesSent += Math.min(asset.bytes.length - peer.active.next * CHUNK_BYTES, CHUNK_BYTES);
+      stats.peakBuffered = Math.max(stats.peakBuffered, peer.link.bufferedAmount());
       peer.active.next += 1;
       if (peer.active.next === peer.active.count) {
         stats.sent += 1;
@@ -121,6 +126,7 @@ export function createAssetSender({
       const peer = peers.get(id);
       if (!peer) return;
       peers.delete(id);
+      if (peer.active) stats.cancelled += 1;
       peer.offDrain();
       if (peer.timer !== null) clearTimer(peer.timer);
     },

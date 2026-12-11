@@ -1,7 +1,13 @@
 const DM_TOOLBOX_BUILD = {
   name: "The DM's Toolbox",
-  version: "2.3.37",
+  version: "2.4.0",
   recentChanges: [
+    "New (Live Share, in development): the Battle Map has a Live Share button next to Save; it opens the Live Share page in a new tab, where you start the session and get the join link for your players",
+    "New (Live Share, in development): Live Share copes better with bad networks: a player whose connection dies without warning now reconnects by itself and the map image still finishes, a player connected for hours keeps the relay after the DM's page reloads, and if the relay is busy handing out connection details the page says so and connects directly",
+    "New (Live Share, in development): reloading the DM's Live Share tab no longer ends the session: players see that the DM is reconnecting and get their seats back by themselves, and an open Battle Map shares its saved map again without rebuilding it",
+    "New (Live Share, in development): players get their seat back by themselves after reloading the page or losing the connection for a moment, and the map catches up without downloading images again",
+    "New (Live Share, in development): players can ping the map: click or tap a spot and every player sees a marker there for a few seconds, with the seat's name",
+    "New (Live Share, in development): the Live Share page is a page a DM can run a session from: session status, Start and End Session, the join link, seats, password, lock and what is being shared, in plain words",
     "New (Live Share, in development): players get a real join screen: they choose their seat, enter the password only if you set one, and press Join Room; if joining fails they stay on the form and are told why, they are told when no seats are open yet or no map is shared, and when a session ends they see why (ended, removed, seat reset or disabled); Leave Session frees their seat, but reloading the page keeps it reserved until you reset it",
     "New (Live Share, in development): players now join a seat before they see anything; the Live Share page can add, rename, disable, kick and reset seats, set a password and lock the room (working controls, not the final design), and up to 8 players can be connected at once",
     "New (Live Share, in development): groundwork for letting players join a room: seats the DM controls, an optional room password and lock, a private key per seat so a dropped player can take their seat back, and a stricter message format; nothing changes for players yet",
