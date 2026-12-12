@@ -17,11 +17,27 @@ The DM's Toolbox has evolved through focused feature releases. Minor versions (2
 - **1.9.x**: Battle map measurement tools, persistent fog shapes, and generator integration across NPC/Tavern/Shop systems
 - **1.8.x**: Spell database expansion to 432+ spells, inventory management, loot generator overhaul, and character token generation
 
-**Current version: 2.4.0 (December 2026, release candidate)**
+**Current version: 2.4.1 (December 2026, not yet tagged)**
 
 ---
 
 ## [Unreleased]
+
+## [2.4.1] - 2026-12-11 (not yet tagged)
+**Live Share: the session panel on the Battle Map, and player pings on the DM's map**
+
+### Live Share (in development)
+- **Live Share panel:** the Battle Map's **Live Share** button now opens a panel on the right of the map (a sheet from the bottom on phones) holding the Live Share page itself: Start and End Session, the join link, seats, password and lock. No second tab to manage. Close it with ✕, Esc or the button: Live Share keeps running and players stay connected, and the button shows the session in short ("2 players · Sharing", "Not running", "Another tab shares"). Opening the panel starts nothing by itself.
+- **Pings on the DM's map:** when a player pings the map, the DM's Battle Map shows it too, with the seat's name, at that spot for about three seconds, whether the panel is open or closed. Only pings Live Share accepted from a joined player appear (never from a waiting, removed or rate-limited player); nothing is saved or replayed, and ending the session clears them.
+- **Reloading the Battle Map** brings a panel-run session back by itself, through the existing host recovery (players keep their seats). Closing the Battle Map ends it unless it is reopened within about a minute.
+- The standalone Live Share page (`/live-share`) still works; only one page runs Live Share at a time, and the other says so.
+- The floating Live Share card in the Battle Map's corner is gone: its lines (what players have, unsaved edits private, Publish from this tab) are in the panel.
+
+### Technical
+- Session authority is unchanged: the embedded page is the session host (Web Lock, room, players, recovery record) exactly as in its own tab, and the Battle Map only publishes over the surface boundary. `?embedded=1` changes presentation only.
+- Surface boundary: new targeted host → surface `player-ping { surface, id, x, y, seat: { id, name } }`, sent after the host accepts a ping, to the active compatible publisher only (ADR §6.16).
+- New `js/modules/live-share/live-share-panel.js`; the drawer is hidden with `visibility` and `inert`, never by unloading the frame.
+- Tests: `live-share-panel.test.js` (new), ping and boundary unit tests, `live-share-entry.spec.js` (rewritten for the panel: 9 tests), DM-side checks in `live-share-map-ping.spec.js`, and the host UX and Battle Map session specs updated for the panel. Chromium only; Safari, Firefox and mobile not validated for these changes.
 
 ## [2.4.0] - 2026-12-11 (release candidate, not yet tagged)
 **Live Share: the DM's session page, pings, reconnect and refresh recovery, and networking hardening (Milestones 5C, 6, 7 and 8)**

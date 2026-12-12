@@ -113,9 +113,44 @@ function expectAnchored(pings, x, y, tolerance = 1) {
   }
 }
 
+// 2.4.1: every ping the DM's Battle Map draws, in order (seat name, world point), whenever it appears.
+function logDmPings() {
+  window.__dmPings = [];
+  document.addEventListener('DOMContentLoaded', () => {
+    new MutationObserver((records) => {
+      for (const r of records) {
+        for (const n of r.addedNodes) {
+          if (n.nodeType === 1 && n.classList.contains('ls-ping') && n.closest('[data-testid="dm-ping-overlay"]')) {
+            window.__dmPings.push({ label: n.querySelector('.ls-ping-label').textContent, seat: n.dataset.seatId, x: Number(n.dataset.x), y: Number(n.dataset.y) });
+          }
+        }
+      }
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  });
+}
+const dmLog = (host) => host.evaluate(() => window.__dmPings);
+const dmShown = (host) => host.locator('[data-testid="dm-ping-overlay"] .ls-ping').count();
+// Where the DM's Battle Map draws each ping's dot, in world coordinates through its current view.
+async function dmDrawn(host) {
+  await settle(host);
+  return host.evaluate(() => {
+    const ui = document.getElementById('uiLayer').getBoundingClientRect();
+    const v = window.BattleMapLiveShare.getView();
+    return [...document.querySelectorAll('[data-testid="dm-ping-overlay"] .ls-ping')].map((node) => {
+      const r = node.querySelector('.ls-ping-dot').getBoundingClientRect();
+      const cx = (r.left + r.width / 2 - ui.left) * (v.width / ui.width);
+      const cy = (r.top + r.height / 2 - ui.top) * (v.height / ui.height);
+      return { label: node.querySelector('.ls-ping-label').textContent, seat: node.dataset.seatId, drawn: { x: (cx - v.x) / v.scale, y: (cy - v.y) / v.scale } };
+    });
+  });
+}
+
 // The DM's session and Battle Map with a saved 800 x 600 map, and the room's join link.
 async function room(browser) {
   const { hostContext, host, hostErrors, session } = await openHost(browser);
+  await hostContext.addInitScript(logDmPings);
+  await host.reload(); // the Battle Map with the DM ping log
+  await host.waitForFunction(() => window.BattleMapLiveShare);
   await importMap(host, await makeMap(host), { tokens: TOKENS });
   const joinUrl = await startRoom(session);
   return { hostContext, host, hostErrors, session, joinUrl };
@@ -177,6 +212,13 @@ test.describe('Live Share map pings (Milestone 6)', () => {
     expect(Object.keys(requests[0]).sort()).toEqual(['surface', 'type', 'v', 'x', 'y']);
     expect(requests[0]).toMatchObject({ v: 1, type: 'map-ping', surface: 'battle-map' });
 
+    // 2.4.1: the DM's Battle Map shows it too, with the seat the host gave it, on the same map point.
+    await expect.poll(async () => (await dmDrawn(host)).map((p) => [p.label, p.seat]), { timeout: 5000 }).toEqual([['Aria', a[0].seat]]);
+    for (const p of await dmDrawn(host)) {
+      expect(Math.abs(p.drawn.x - a[0].x)).toBeLessThan(1.5);
+      expect(Math.abs(p.drawn.y - a[0].y)).toBeLessThan(1.5);
+    }
+
     // The waiting player got nothing: no ping, no coordinates, no name.
     await A.page.waitForTimeout(300);
     expect(await pingsReceived(W.page)).toBe(0);
@@ -226,6 +268,14 @@ test.describe('Live Share map pings (Milestone 6)', () => {
     await clickWorld(B.page, 600, 150);
     for (const p of [A, B, C, D]) await expect.poll(async () => (await shownPings(p.page)).map((s) => s.label), { timeout: 5000 }).toEqual(['Bram']);
     expect(await pingsReceived(W.page)).toBe(0);
+    // The DM saw exactly the two accepted pings, each with its own seat and point.
+    await expect.poll(() => dmLog(host), { timeout: 5000 }).toEqual([
+      { label: 'Aria', seat: a[0].seat, x: a[0].x, y: a[0].y },
+      { label: 'Bram', seat: await seatRow(session, 'Bram').getAttribute('data-seat-id'), x: expect.any(Number), y: expect.any(Number) },
+    ]);
+    const [, bramPing] = await dmLog(host);
+    expect(Math.abs(bramPing.x - 600)).toBeLessThan(1.5);
+    expect(Math.abs(bramPing.y - 150)).toBeLessThan(1.5);
 
     expect(hostErrors).toEqual([]);
     for (const p of [A, B, C, D, W]) expect(p.errors).toEqual([]);
@@ -350,6 +400,9 @@ test.describe('Live Share map pings (Milestone 6)', () => {
     // The others still ping each other.
     await clickWorld(B.page, 500, 400);
     await expect.poll(async () => (await received()).slice(1), { timeout: 5000 }).toEqual([4, 4, 0]);
+    // 2.4.1: the DM's map showed the four accepted pings only: nothing from the waiting player, the junk,
+    // the off-map point, the locked-out join, or the kicked player's stale link.
+    await expect.poll(async () => (await dmLog(host)).map((p) => p.label), { timeout: 5000 }).toEqual(['Aria', 'Bram', 'Cyd', 'Bram']);
     expect((await diagnostics(host)).players).toMatchObject({ admitted: 2, sendsBlocked: 0 });
     expect(JSON.stringify((await diagnostics(host)).players)).not.toMatch(/secret-pw|"x":|Aria/);
 
@@ -458,12 +511,15 @@ test.describe('Live Share map pings (Milestone 6)', () => {
     await A.page.waitForTimeout(1500);
     expect(await pingsReceived(A.page)).toBe(2);
     expect(await pingsReceived(B.page)).toBe(2);
+    expect(await dmLog(reopened)).toEqual([]); // 2.4.1: the DM's map gets no old ping either
 
     // A ping on screen when the DM ends the session is gone at once, long before it would expire.
     await clickWorld(A.page, 400, 300);
     for (const p of [A, B]) await expect.poll(() => pingCount(p.page), { timeout: 5000 }).toBe(1);
+    await expect.poll(() => dmShown(reopened), { timeout: 5000 }).toBe(1);
     const ended = Date.now();
     await endSession(session);
+    await expect.poll(() => dmShown(reopened), { timeout: 2500 }).toBe(0);
     for (const p of [A, B]) await expect(p.page.getByTestId('player')).toHaveAttribute('data-state', 'session-ended', { timeout: 5000 });
     for (const p of [A, B]) expect(await pingCount(p.page)).toBe(0);
     expect(Date.now() - ended).toBeLessThan(2500);

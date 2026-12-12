@@ -177,12 +177,14 @@ function setup({ supported = { [BM]: [BATTLE_MAP_SURFACE_VERSION] } } = {}) {
       instanceId: id,
       getPublication: () => state.pub,
       getAsset: (assetId) => state.assets.get(assetId) || null,
+      onPing: (p) => s.pings.push(p),
       openChannel: bus.open,
       setRepeat: () => 1,
       clearRepeat: () => {},
       win: null,
     });
     s.state = state;
+    s.pings = [];
     s.set = (pubNext, assetsNext = []) => {
       state.pub = pubNext;
       for (const a of assetsNext) state.assets.set(a.meta.assetId, a);
@@ -892,5 +894,111 @@ describe('host → players from the publication store', () => {
     link.buffered = 0;
     t.assetSender.request('p1', []); // pump
     expect(link.sent.some((d) => typeof d === 'string' && d.includes('"asset-abort"') && d.includes('superseded'))).toBe(true);
+  });
+});
+
+// ---- 2.4.1: accepted player pings for the DM's Battle Map ---------------------------------------------
+
+describe("player-ping: accepted pings reach the DM's active Battle Map only (2.4.1)", () => {
+  const SEAT = { id: 's3', name: 'Aria' };
+  const good = (fields = {}, to = ID1) => envelope('player-ping', 'host', { surface: BM, id: 1, x: 400, y: 300, seat: SEAT, ...fields }, to);
+
+  it('parses an accepted ping addressed to this instance, and nothing else', () => {
+    expect(parseHostMessage(good(), ID1)).toEqual({ ok: true, message: { type: 'player-ping', surface: BM, id: 1, x: 400, y: 300, seat: SEAT } });
+    expect(parseHostMessage(good({}, ID2), ID1)).toEqual({ ok: false, error: 'not for this instance' });
+    expect(parseHostMessage(envelope('player-ping', 'host', { surface: BM, id: 1, x: 400, y: 300, seat: SEAT }), ID1).ok).toBe(false); // never a broadcast
+    for (const bad of [
+      good({ surface: 'initiative' }),
+      good({ id: 0 }),
+      good({ x: '400' }),
+      good({ y: 1e12 }),
+      good({ seat: { id: SEAT.id } }),
+      good({ seat: { ...SEAT, name: '' } }),
+      good({ seat: { ...SEAT, name: 'x'.repeat(41) } }),
+      good({ seat: { ...SEAT, credential: 'c' } }),
+      good({ seat: { id: 'not a seat id', name: 'Aria' } }),
+      good({ password: 'pw' }),
+      { ...good(), from: ID2 },
+    ]) {
+      expect(parseHostMessage(bad, ID1).ok).toBe(false);
+    }
+  });
+
+  async function running() {
+    const t = setup();
+    t.host.start();
+    t.host.setSession({ running: true, players: 1 });
+    await t.bus.settle();
+    return t;
+  }
+  const P = (id) => ({ id, x: 400 + id, y: 300, seat: SEAT });
+
+  it('goes to the active publisher only; an inactive tab never shows it', async () => {
+    const t = await running();
+    const older = t.surface();
+    older.start();
+    await t.bus.settle();
+    const active = t.surface();
+    active.start();
+    await t.bus.settle();
+    expect(active.status().active).toBe(true);
+    expect(t.host.ping(BM, P(1))).toBe(true);
+    await t.bus.settle();
+    expect(active.pings).toEqual([P(1)]);
+    expect(older.pings).toEqual([]);
+    // A tab forging a ping to itself on the control channel is not the host: ignored.
+    t.bus.inject(CONTROL_CHANNEL, envelope('player-ping', older.status().instanceId, { surface: BM, id: 9, x: 1, y: 1, seat: SEAT }, active.status().instanceId));
+    await t.bus.settle();
+    expect(active.pings).toEqual([P(1)]);
+    // The role moves (a claim): the next ping goes to the new publisher only.
+    older.claim();
+    await t.bus.settle();
+    expect(older.status().active).toBe(true);
+    t.host.ping(BM, P(2));
+    await t.bus.settle();
+    expect(older.pings).toEqual([P(2)]);
+    expect(active.pings).toEqual([P(1)]);
+    expect(t.host.diagnostics().pings).toEqual({ sent: 2, dropped: 0 });
+    expect(JSON.stringify(t.host.diagnostics())).not.toMatch(/Aria|"x":4/);
+  });
+
+  it('dropped with no session, no Battle Map, or a Battle Map that stopped responding or left; nothing is kept for later', async () => {
+    const t = setup();
+    t.host.start();
+    expect(t.host.ping(BM, P(1))).toBe(false); // no session
+    t.host.setSession({ running: true, players: 1 });
+    expect(t.host.ping(BM, P(2))).toBe(false); // no Battle Map yet
+    const s = t.surface();
+    s.start();
+    await t.bus.settle();
+    expect(s.pings).toEqual([]); // registering replays nothing
+    t.tick(NOT_RESPONDING_MS + 1);
+    t.host.checkLiveness();
+    expect(t.host.ping(BM, P(3))).toBe(false); // not responding
+    s.start(); // back (a hidden tab's late heartbeat)
+    await t.bus.settle();
+    expect(t.host.ping(BM, P(4))).toBe(true);
+    await t.bus.settle();
+    expect(s.pings).toEqual([P(4)]);
+    s.close();
+    await t.bus.settle();
+    expect(t.host.ping(BM, P(5))).toBe(false); // said bye
+    t.host.setSession({ running: false });
+    expect(t.host.ping(BM, P(6))).toBe(false);
+    expect(t.host.diagnostics().pings).toEqual({ sent: 1, dropped: 5 });
+  });
+
+  it('a publisher shows a ping only while it is active in a running session', async () => {
+    const t = await running();
+    const s = t.surface();
+    s.start();
+    await t.bus.settle();
+    const to = s.status().instanceId;
+    t.host.setSession({ running: false });
+    await t.bus.settle();
+    // A host message arriving after the session ended (a late one) is not shown.
+    t.bus.inject(CONTROL_CHANNEL, envelope('player-ping', 'host', { surface: BM, id: 7, x: 1, y: 1, seat: SEAT }, to));
+    await t.bus.settle();
+    expect(s.pings).toEqual([]);
   });
 });

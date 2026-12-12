@@ -24,6 +24,9 @@ import {
   screenOf,
   tokenMenu,
   liveShareState,
+  openLiveSharePanel,
+  closeLiveSharePanel,
+  claimPublisher,
   watchErrors,
   recordPlayerTraffic,
   joinSeat,
@@ -267,8 +270,12 @@ test.describe('Live Share: the Battle Map publishes to the session page (5A.4)',
     const A = await hostSnapshot(tab1);
     const p = await joinPlayer(browser, await startRoom(session));
     await expect.poll(() => playerRevision(p.player)).toBe(A.revision);
+    await openLiveSharePanel(tab2);
     await expect(tab2.getByTestId('bm-claim-publisher')).toBeVisible();
+    await closeLiveSharePanel(tab2);
+    await openLiveSharePanel(tab1);
     await expect(tab1.getByTestId('bm-claim-publisher')).toBeHidden();
+    await closeLiveSharePanel(tab1);
 
     // The inactive tab saves a change: stored locally (it is the same IndexedDB map), players untouched.
     await tab2.reload(); // pick up the map tab 1 saved
@@ -276,7 +283,7 @@ test.describe('Live Share: the Battle Map publishes to the session page (5A.4)',
     await expect(liveShareState(tab2)).toHaveAttribute('data-state', 'active'); // newest registration again, same map
     await expect(publication(tab2)).toHaveText('Players have your last saved map.', { timeout: 15000 });
     expect(await hostSnapshot(tab2)).toEqual(A); // identical content: no new revision
-    await tab1.getByTestId('bm-claim-publisher').click(); // the DM picks tab 1
+    await claimPublisher(tab1); // the DM picks tab 1
     await expect(liveShareState(tab1)).toHaveAttribute('data-state', 'active');
     await expect(liveShareState(tab2)).toHaveAttribute('data-state', 'inactive');
     await drag(tab2, { x: 125, y: 125 }, 100, 0);
@@ -288,7 +295,7 @@ test.describe('Live Share: the Battle Map publishes to the session page (5A.4)',
 
     // Claiming from tab 2 switches the publisher: its last SAVED map reaches the player.
     await drag(tab2, { x: 225, y: 125 }, 0, 80); // and an unsaved edit on top, which must not leak
-    await tab2.getByTestId('bm-claim-publisher').click();
+    await claimPublisher(tab2);
     await expect(liveShareState(tab2)).toHaveAttribute('data-state', 'active');
     await expect.poll(() => playerRevision(p.player), { timeout: 15000 }).toBe(A.revision + 1);
     const B = await hostSnapshot(tab2);

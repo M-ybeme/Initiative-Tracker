@@ -360,6 +360,23 @@ export async function openBattleMap(context, session, errors = [], page = HOST_P
 
 // The Battle Map's Live Share panel state ('not-running' | 'active' | 'inactive' | 'incompatible').
 export const liveShareState = (host) => host.getByTestId('bm-live-share-status');
+// 2.4.1: the Battle Map's Live Share panel (the status above the embedded Live Share page, and "Publish
+// from this tab", are inside it). Opening it also loads the embedded page, which defers to a Live Share
+// page already open in another tab.
+export async function openLiveSharePanel(host) {
+  if ((await host.getByTestId('open-live-share').getAttribute('aria-expanded')) !== 'true') await host.getByTestId('open-live-share').click();
+  await expect(host.getByTestId('live-share-drawer')).toBeVisible();
+}
+export async function closeLiveSharePanel(host) {
+  if ((await host.getByTestId('open-live-share').getAttribute('aria-expanded')) === 'true') await host.getByTestId('close-live-share').click();
+  await expect(host.getByTestId('live-share-drawer')).toBeHidden();
+}
+// "Publish from this tab", from the panel, which is closed again after.
+export async function claimPublisher(host) {
+  await openLiveSharePanel(host);
+  await host.getByTestId('bm-claim-publisher').click();
+  await closeLiveSharePanel(host);
+}
 
 // Decode the background the player is showing and read pixels from it (in background pixels).
 export function playerBackgroundPixels(player, points) {

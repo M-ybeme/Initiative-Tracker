@@ -10,6 +10,13 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" />
   <link href="/css/site.css" rel="stylesheet" />
   <link rel="icon" type="image/png" href="/images/dndFavicon (2).png" />
+  <!-- 2.4.1: embedded in the Battle Map's Live Share panel (?embedded=1 inside a frame), set before the
+       first paint. Presentation only; the same rule as isEmbedded() in live-share-panel.js. -->
+  <script>
+    try {
+      if (new URLSearchParams(location.search).get('embedded') === '1' && window.parent !== window) document.documentElement.classList.add('ls-embedded');
+    } catch (e) {}
+  </script>
 
   <style>
     .ls-diag { font-size: .8rem; max-height: 24rem; overflow: auto; white-space: pre-wrap; word-break: break-word; }
@@ -29,15 +36,23 @@
     .ls-confirm { max-width: 32rem; width: calc(100% - 2rem); border: 1px solid var(--bs-border-color); border-radius: .5rem; background: var(--bs-body-bg); color: var(--bs-body-color); padding: 0; }
     .ls-confirm::backdrop { background: rgba(0, 0, 0, .6); }
     .ls-details > summary { cursor: pointer; }
+    /* Embedded in the Battle Map's panel (2.4.1): no page background or page heading, full width. */
+    .ls-embedded-only { display: none; }
+    html.ls-embedded body { background: var(--bs-body-bg); background-image: none; }
+    html.ls-embedded main.container { max-width: none !important; padding: .75rem !important; }
+    html.ls-embedded .ls-standalone-only { display: none !important; }
+    html.ls-embedded .ls-embedded-only { display: block; }
+    html.ls-embedded .card { --bs-card-spacer-y: .75rem; --bs-card-spacer-x: .75rem; }
   </style>
 </head>
 <body>
   <!-- Live Share session host (Milestones 5A.2-5C). This tab owns the Live Share room and every player
        connection; Toolbox pages that share something publish to it (docs/live-share-session-host-
-       architecture.md). Not linked from the site navigation yet (Milestone 9: experimental release). -->
+       architecture.md). Not linked from the site navigation yet (Milestone 9: experimental release). Since
+       2.4.1 the Battle Map's Live Share panel shows this page embedded (?embedded=1). -->
   <main class="container py-4" style="max-width: 900px;">
-    <h1 class="h3 mb-1"><i class="bi bi-broadcast" aria-hidden="true"></i> Live Share <span class="badge text-bg-secondary align-middle fs-6">Preview</span></h1>
-    <p class="text-body-secondary mb-3">Show your Battle Map to your players in their own browsers.</p>
+    <h1 class="h3 mb-1 ls-standalone-only"><i class="bi bi-broadcast" aria-hidden="true"></i> Live Share <span class="badge text-bg-secondary align-middle fs-6">Preview</span></h1>
+    <p class="text-body-secondary mb-3 ls-standalone-only">Show your Battle Map to your players in their own browsers.</p>
 
     <div id="ls-owner" class="alert alert-secondary" role="status" data-testid="owner-status" data-state="claiming">Checking whether Live Share is already open in another tab…</div>
     <div id="ls-config-error" class="alert alert-danger d-none" role="alert"></div>
@@ -125,9 +140,10 @@
           <h2 class="h5" id="ls-sharing-title">Sharing</h2>
           <p class="mb-2" role="status" aria-live="polite"><span id="ls-share-status" data-testid="share-status" data-state="none"></span></p>
           <ul id="ls-surfaces" class="list-group mb-2" data-testid="surfaces" aria-label="Open Toolbox pages"></ul>
-          <button id="ls-open-battlemap" type="button" class="btn btn-sm btn-outline-light" data-testid="open-battlemap" aria-describedby="ls-open-battlemap-note"><i class="bi bi-map" aria-hidden="true"></i> Open Battle Map</button>
-          <p id="ls-open-battlemap-note" class="small mt-2 mb-0" role="status" aria-live="polite" data-testid="open-battlemap-note"></p>
-          <p class="small text-body-secondary mt-2 mb-0">The Battle Map opens in its own tab. Players see your last saved map with your fog; unsaved edits, hidden tokens and HP stay private. Closing the Battle Map doesn't end the session.</p>
+          <button id="ls-open-battlemap" type="button" class="btn btn-sm btn-outline-light ls-standalone-only" data-testid="open-battlemap" aria-describedby="ls-open-battlemap-note"><i class="bi bi-map" aria-hidden="true"></i> Open Battle Map</button>
+          <p id="ls-open-battlemap-note" class="small mt-2 mb-0 ls-standalone-only" role="status" aria-live="polite" data-testid="open-battlemap-note"></p>
+          <p class="small text-body-secondary mt-2 mb-0 ls-standalone-only">The Battle Map opens in its own tab. Players see your last saved map with your fog; unsaved edits, hidden tokens and HP stay private. Closing the Battle Map doesn't end the session.</p>
+          <p class="small text-body-secondary mt-2 mb-0 ls-embedded-only">Players see your last saved map with your fog; unsaved edits, hidden tokens and HP stay private. Closing this panel doesn't end the session; closing or leaving the Battle Map does, unless you come back within about a minute.</p>
         </div>
       </section>
     </div>

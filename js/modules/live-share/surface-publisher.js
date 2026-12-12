@@ -12,6 +12,8 @@
  *                        kind, mime, width, height, byteLength }] }, or null. Revisionless: the host
  *                        assigns the revisions players see.
  *     getAsset(id)       { bytes } (Uint8Array or ArrayBuffer) of an asset that publication references
+ *     onPing(ping)       optional (2.4.1): a player ping the host accepted, { id, x, y, seat: { id, name } },
+ *                        while this tab is the active publisher; an event, shown and forgotten
  *     hasPublication()   optional: whether the surface has something to publish, even if it is not
  *                        ready to offer yet (default: getPublication() is not null). It is what the
  *                        host's role rule hears in surface-hello.
@@ -43,6 +45,7 @@ export function createSurfacePublisher({
   getAsset,
   hasPublication = null,
   onStatus = () => {},
+  onPing = () => {},
   openChannel = (name) => new globalThis.BroadcastChannel(name),
   instanceId = newInstanceId(),
   heartbeatMs = HEARTBEAT_MS,
@@ -123,6 +126,11 @@ export function createSurfacePublisher({
       return;
     }
     const msg = parsed.message;
+    if (msg.type === 'player-ping') {
+      // Only the publisher shows pings: a tab that lost the role meanwhile ignores a late one.
+      if (state.active && state.running && msg.surface === surface) onPing({ id: msg.id, x: msg.x, y: msg.y, seat: msg.seat });
+      return;
+    }
     switch (msg.type) {
       case 'host-hello':
         // A host (re)started or its session started or ended: its store may be empty, so announce

@@ -55,9 +55,14 @@ import { createRecoveryMarker, RECOVERY_CHANNEL } from './modules/live-share/hos
 import { createHostRecovery } from './modules/live-share/host-recovery.js';
 import { createPublicationStore } from './modules/live-share/publication-store.js';
 import { createSessionHostBoundary } from './modules/live-share/session-host-boundary.js';
+import { isEmbedded, forwardEscape } from './modules/live-share/live-share-panel.js';
 import { battleMapSurface, BATTLE_MAP_SURFACE } from './modules/live-share/battlemap-publication.js';
 
 const params = new URLSearchParams(location.search);
+// 2.4.1: shown inside the Battle Map's Live Share panel. Presentation only (live-share.html's styles,
+// Escape closes the panel, no window name): the session behaves exactly as in its own tab.
+const embedded = isEmbedded(location.search, window);
+if (embedded) forwardEscape({ doc: document, win: window });
 const $ = (id) => document.getElementById(id);
 const relayUrl = resolveRelayUrl(location);
 const linkOptions = {
@@ -103,7 +108,11 @@ function renderDiagnostics() {
 // short label is the status; the detail says what it means for the DM. Technical detail goes only
 // to the troubleshooting section.
 let hostState = 'idle';
-const KEEP_OPEN = "Keep this tab open while you play. If you reload it by mistake, the session comes back by itself; if you close it, players wait about a minute and then the session ends.";
+// Embedded in the Battle Map's panel (2.4.1), the page to keep open is the Battle Map.
+const KEEP_OPEN = embedded
+  ? 'Keep the Battle Map open while you play (closing this panel is fine). If you reload the Battle Map by mistake, the session comes back by itself; if you close it, players wait about a minute and then the session ends.'
+  : "Keep this tab open while you play. If you reload it by mistake, the session comes back by itself; if you close it, players wait about a minute and then the session ends.";
+const HERE = embedded ? 'This panel' : 'This tab';
 const HOST_STATES = {
   idle: ['Not running', `Start a session when you're ready, then add a seat for each player and send them the join link. ${KEEP_OPEN}`],
   starting: ['Starting…', 'Opening your room…'],
@@ -119,7 +128,7 @@ const RECOVERY_FAILED = {
   expired: "Could not recover the previous Live Share session: it ended because this page didn't come back in time. Players were disconnected. Your Battle Map is unchanged. Start a new session to continue.",
 };
 // Shown under the status while a live session could not be saved for refresh recovery.
-const RECOVERY_UNAVAILABLE = "Refresh recovery unavailable: this browser didn't let Live Share save the session, so reloading or closing this tab ends it for everyone.";
+const RECOVERY_UNAVAILABLE = `Refresh recovery unavailable: this browser didn't let Live Share save the session, so reloading or closing ${embedded ? 'the Battle Map' : 'this tab'} ends it for everyone.`;
 const START_FAILED = {
   unreachable: "Couldn't reach the Live Share server. Check your internet connection and try again.",
   timeout: "Couldn't reach the Live Share server. Check your internet connection and try again.",
@@ -736,18 +745,19 @@ function showOwnership(state, takeover = false) {
   box.dataset.state = state;
   box.classList.remove('d-none', 'alert-secondary', 'alert-info', 'alert-warning', 'alert-danger');
   if (state === 'owner') {
-    window.name = SESSION_HOST_WINDOW;
+    // A tab is found by this name; a panel's frame is not (nothing may navigate it away by name).
+    if (!embedded) window.name = SESSION_HOST_WINDOW;
     startBoundary(); // only the owner answers surfaces: a waiting tab must not
     box.classList.toggle('d-none', !takeover);
     box.classList.add('alert-info');
-    box.textContent = takeover ? 'The other Live Share tab closed, so this tab runs Live Share now. Start a session when you are ready.' : '';
+    box.textContent = takeover ? `The other Live Share tab closed, so ${HERE.toLowerCase()} runs Live Share now. Start a session when you are ready.` : '';
   } else if (state === 'busy') {
     box.classList.add('alert-warning');
     box.textContent =
-      'Live Share is already open in another tab of this browser. Switch to that tab to run your session (only one tab can). This tab takes over by itself if you close the other one.';
+      `Live Share is already open in another tab of this browser. Switch to that tab to run your session (only one tab can). ${HERE} takes over by itself if you close the other one.`;
   } else if (state === 'recovering-elsewhere') {
     box.classList.add('alert-warning');
-    box.textContent = 'Live Share is recovering in another tab. This tab waits and starts nothing.';
+    box.textContent = `Live Share is recovering in another tab. ${HERE} waits and starts nothing.`;
   } else if (state === 'unsupported') {
     box.classList.add('alert-danger');
     box.textContent = "This browser can't host Live Share: it doesn't support Web Locks, which keep one Live Share tab in charge. Use a current Chrome, Edge, Firefox or Safari.";
@@ -841,6 +851,8 @@ function createPlayers(admission = createAdmissionModel()) {
   return createSessionPlayers({
     admission,
     getSnapshot: () => store.snapshot(BATTLE_MAP_SURFACE),
+    // 2.4.1: an accepted ping also goes to the DM's active Battle Map (never stored or replayed).
+    onPing: (ping) => boundary && boundary.ping(ping.surface, ping),
     getAsset: (id) => store.getAsset(BATTLE_MAP_SURFACE, id),
     hasAsset: (id) => store.hasAsset(BATTLE_MAP_SURFACE, id),
     onChange: () => {

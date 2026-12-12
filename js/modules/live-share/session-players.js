@@ -88,6 +88,9 @@ export const ADMISSION_QUEUE_LIMIT = 8;
  * @param {(id: string) => object|null} options.getAsset   a committed asset (never a pending one)
  * @param {(id: string) => boolean} options.hasAsset
  * @param {() => void} [options.onChange]            seats, admission or links changed
+ * @param {(ping: object) => void} [options.onPing]  an ACCEPTED ping, { surface, id, x, y, seat: { id,
+ *                                                   name } } with the seat from the model (2.4.1: for
+ *                                                   the DM's Battle Map); never a refused or limited one
  * @param {object} [options.admission]               for tests; one fresh model per session otherwise
  */
 export function createSessionPlayers({
@@ -95,6 +98,7 @@ export function createSessionPlayers({
   getAsset,
   hasAsset,
   onChange = () => {},
+  onPing = () => {},
   admission = createAdmissionModel(),
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (t) => clearTimeout(t),
@@ -273,10 +277,17 @@ export function createSessionPlayers({
       stats.pings.refused += 1;
       return;
     }
-    const encoded = encodeMapPing({ surface: message.surface, id: ++lastPingId, x, y, seat });
+    const id = ++lastPingId;
+    const encoded = encodeMapPing({ surface: message.surface, id, x, y, seat });
     if (!encoded.ok) return;
     stats.pings.accepted += 1;
     for (const p of [...peers.values()]) if (!p.closing && stateOf(p.id) === 'admitted') send(p, 'map-ping', encoded.text);
+    // The DM's map too (2.4.1): the same accepted event, the seat as the model has it.
+    try {
+      onPing({ surface: message.surface, id, x, y, seat: { id: seat.id, name: seat.name } });
+    } catch {
+      // The page's presentation of a ping never affects the session.
+    }
   }
 
   function receive(peer, data) {

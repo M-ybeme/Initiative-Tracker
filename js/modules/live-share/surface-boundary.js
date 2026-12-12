@@ -18,8 +18,10 @@
  * refused. What a structured publication may contain is the surface's own schema
  * (battlemap-publication.js); this file checks only the envelope and the message shapes.
  *
- * Never on this boundary: seats, player names, passwords, credentials or admission state (5B). The
- * session status a surface gets is { running, players: <count> }, nothing more.
+ * Never on this boundary: seat lists, passwords, credentials or admission state (5B). The session status
+ * a surface gets is { running, players: <count> }, nothing more. One exception, an event rather than
+ * state (2.4.1): a player's map ping the host ACCEPTED goes to the active Battle Map with the pinging
+ * seat's id and the name the DM gave it, so the DM sees who points where. Never stored or replayed.
  *
  *   surface -> host  surface-hello { surface, surfaceVersion, hasPublication }   on load and on host-hello
  *                    surface-heartbeat {}                                         ~5 s (throttled when hidden)
@@ -33,8 +35,12 @@
  *                    publication-need { publicationSeq, assetIds }                to one instance
  *                    publication-committed { publicationSeq, revision }           to one instance
  *                    publication-rejected { publicationSeq, reason }              to one instance
+ *                    player-ping { surface, id, x, y, seat: { id, name } }        to the active instance
+ *                                    an accepted map ping (2.4.1): world coordinates, the host's seat
  */
 import { isAssetId, validateAssetMeta, chunkCountFor } from './asset-protocol.js';
+import { isPingCoord, PING_SURFACES } from './protocol-v1.js';
+import { isSeatId, MAX_SEAT_NAME } from './admission.js';
 
 export const BOUNDARY_MARKER = 'dmtoolbox.live-share';
 export const BOUNDARY_PROTOCOL_VERSION = 1;
@@ -95,6 +101,7 @@ const HOST_TO_SURFACE = {
   'publication-need': { fields: ['publicationSeq', 'assetIds'] },
   'publication-committed': { fields: ['publicationSeq', 'revision'] },
   'publication-rejected': { fields: ['publicationSeq', 'reason'] },
+  'player-ping': { fields: ['surface', 'id', 'x', 'y', 'seat'] },
 };
 
 /**
@@ -223,6 +230,14 @@ export function parseHostMessage(msg, instanceId) {
       case 'publication-rejected':
         if (!isSeq(msg.publicationSeq) || !REJECT_REASONS.includes(msg.reason)) return { ok: false, error: 'bad publication-rejected' };
         return { ok: true, message: { ...base, publicationSeq: msg.publicationSeq, reason: msg.reason } };
+      case 'player-ping': {
+        const s = msg.seat;
+        if (!PING_SURFACES.includes(msg.surface) || !isSeq(msg.id) || !isPingCoord(msg.x) || !isPingCoord(msg.y)) return { ok: false, error: 'bad player-ping' };
+        if (!isPlainObject(s) || Object.keys(s).length !== 2 || !isSeatId(s.id) || typeof s.name !== 'string' || !s.name.trim() || s.name.length > MAX_SEAT_NAME) {
+          return { ok: false, error: 'bad player-ping' };
+        }
+        return { ok: true, message: { ...base, surface: msg.surface, id: msg.id, x: msg.x, y: msg.y, seat: { id: s.id, name: s.name } } };
+      }
     }
     return { ok: false, error: 'unknown message type' };
   } catch {

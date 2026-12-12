@@ -40,6 +40,10 @@
  * onCommitted(surface) when players' state changed, so the host sends it at once (sendNow).
  *
  * Session status goes to surfaces as { running, players } (a count), never seats or credentials.
+ *
+ * Player pings (2.4.1): ping() passes a ping the session players ACCEPTED to the active, responding,
+ * compatible instance of its surface only, as an event (player-ping). No active Battle Map: dropped.
+ * Never kept, so a surface that registers later, or a host that reloads, replays nothing.
  */
 import { CONTROL_CHANNEL, surfaceDataChannel, SURFACE_TYPES, HOST_ID, NOT_RESPONDING_MS, envelope, parseSurfaceMessage } from './surface-boundary.js';
 
@@ -70,7 +74,7 @@ export function createSessionHostBoundary({
   let session = { running: false, players: 0 };
   let control = null;
   const data = new Map(); // surface -> channel
-  const stats = { messages: 0, refused: 0, lastRefusal: null, unknownInstance: 0, offers: 0, offersRefused: 0, commits: 0, rejections: 0, lastRejection: null };
+  const stats = { messages: 0, refused: 0, lastRefusal: null, unknownInstance: 0, offers: 0, offersRefused: 0, commits: 0, rejections: 0, lastRejection: null, pings: { sent: 0, dropped: 0 } };
 
   const post = (channel, msg) => {
     try {
@@ -300,6 +304,21 @@ export function createSessionHostBoundary({
       onChange();
     },
 
+    /**
+     * An accepted player ping, { id, x, y, seat: { id, name } }, for the active publisher of `surface`
+     * (2.4.1). Returns whether it was sent. Counts only in the diagnostics, never a point or a name.
+     */
+    ping(surface, { id, x, y, seat }) {
+      const record = instances.get(active.get(surface));
+      if (!control || !session.running || !record || record.liveness !== 'open' || !record.compatible) {
+        stats.pings.dropped += 1;
+        return false;
+      }
+      toSurface(record.instanceId, 'player-ping', { surface, id, x, y, seat: { id: seat.id, name: seat.name } });
+      stats.pings.sent += 1;
+      return true;
+    },
+
     /** Mark silent instances "not responding" (status only). Call every few seconds. */
     checkLiveness() {
       let changed = false;
@@ -342,7 +361,7 @@ export function createSessionHostBoundary({
     },
 
     diagnostics() {
-      return { ...stats, session: { ...session }, surfaces: this.surfaces(), store: store.diagnostics() };
+      return { ...stats, pings: { ...stats.pings }, session: { ...session }, surfaces: this.surfaces(), store: store.diagnostics() };
     },
   };
 }

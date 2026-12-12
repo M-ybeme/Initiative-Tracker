@@ -26,6 +26,8 @@ import {
   endSession,
   chooseSeat,
   liveShareState,
+  openLiveSharePanel,
+  closeLiveSharePanel,
 } from '../helpers/battlemap-live-share.js';
 
 const BARD = { id: 't_bard', name: 'Bard', imgSrc: '/images/playerTokens/PlayerBardToken.png', x: 100, y: 100, w: 50, h: 50, rot: 0, showLabel: true };
@@ -427,7 +429,7 @@ test.describe('Live Share host and session UX (5C)', () => {
     await expect.poll(() => second.isClosed()).toBe(true);
     expect(secondDialogs).toEqual([]);
     // The (saved) Battle Map closes without a Live Share warning.
-    await host.getByTestId('bm-live-share-status').click(); // a harmless click, so the browser would ask if armed
+    await host.locator('#tabFog').click(); // a harmless click, so the browser would ask if armed
     const hostDialogs = watchDialogs(host);
     await host.close({ runBeforeUnload: true });
     await expect.poll(() => host.isClosed()).toBe(true);
@@ -472,12 +474,16 @@ test.describe('Live Share host and session UX (5C)', () => {
     expect(created()).toBe(1);
     expect(await opened.evaluate(() => window.__sameLoad)).toBe(true);
     await expect(session.getByTestId('open-battlemap-note')).toHaveText('');
-    // That Battle Map reaches the Live Share page by name: Open Live Share focuses it and opens nothing.
+    // 2.4.1: that Battle Map's Live Share button opens its panel, never a tab; the panel's embedded
+    // page defers to this Live Share tab, which keeps the session.
     await expect(liveShareState(opened)).toHaveAttribute('data-state', 'active');
-    await opened.getByTestId('bm-open-live-share').click();
-    await expect.poll(() => opened.evaluate(() => window.__opens)).toBe(1);
-    expect(await opened.evaluate(() => window.__lastOpen === window.opener)).toBe(true);
+    await openLiveSharePanel(opened);
+    const embedded = opened.frameLocator('[data-testid="live-share-frame"]');
+    await expect(embedded.getByTestId('owner-status')).toHaveAttribute('data-state', 'busy');
+    expect(await opened.evaluate(() => window.__opens)).toBe(0);
     expect(created()).toBe(1);
+    await expect(session.getByTestId('owner-status')).toHaveAttribute('data-state', 'owner');
+    await expect(session.getByTestId('host-status')).toHaveText('Live');
     expect(errors).toEqual([]);
     await context.close();
   });
@@ -504,10 +510,11 @@ test.describe('Live Share host and session UX (5C)', () => {
     await session.getByTestId('share-status').evaluate((el) => (el.textContent = 'stale'));
     await expect(session.getByTestId('share-status')).not.toHaveText('stale', { timeout: 5000 });
     await expect(session.getByTestId('open-battlemap-note')).toHaveText('The Battle Map is already open in another tab.');
-    // The Battle Map side: opened on its own, it can't reach the Live Share tab either, and opens no second one.
+    // The Battle Map side (2.4.1): its Live Share panel opens no tab; the embedded page says Live Share
+    // is already open in another tab, and this one keeps the session.
     const before = context.pages().filter((p) => !p.isClosed()).length;
-    await existing.getByTestId('bm-open-live-share').click();
-    await expect(existing.getByTestId('bm-live-share-note')).toHaveText('Live Share is already open in another tab of this browser: switch to that tab.');
+    await openLiveSharePanel(existing);
+    await expect(existing.frameLocator('[data-testid="live-share-frame"]').getByTestId('owner-status')).toContainText('Live Share is already open in another tab of this browser.');
     await expect.poll(() => context.pages().filter((p) => !p.isClosed()).length).toBe(before);
     await expect(session.getByTestId('owner-status')).toHaveAttribute('data-state', 'owner');
     expect(errors).toEqual([]);
@@ -532,23 +539,24 @@ test.describe('Live Share host and session UX (5C)', () => {
     await context.close();
   });
 
-  test('Open Live Share with no Live Share page open opens one; a second click opens nothing more', async ({ browser }) => {
+  test('With no Live Share page open, the Battle Map runs Live Share in its panel: no tab, the embedded page owns it (2.4.1)', async ({ browser }) => {
     const context = await browser.newContext();
     await context.addInitScript(recordWindowOpens);
     const errors = [];
     const bm = await context.newPage();
     watchErrors(bm, errors);
-    await bm.goto(HOST_PAGE + '&liveshare=1'); // the development panel flag: no Live Share page yet
+    await bm.goto(HOST_PAGE + '&liveshare=1'); // the development flag: the status shows at once
     await expect(liveShareState(bm)).toHaveAttribute('data-state', 'not-running');
     const created = countNewPages(context);
-    const [live] = await Promise.all([context.waitForEvent('page'), bm.getByTestId('bm-open-live-share').click()]);
-    await live.waitForURL(/\/live-share/);
-    await expect(live.getByTestId('owner-status')).toHaveAttribute('data-state', 'owner');
-    await bm.evaluate(() => (window.__firstOpen = window.__lastOpen));
-    await bm.getByTestId('bm-open-live-share').click();
-    await expect.poll(() => bm.evaluate(() => window.__opens)).toBe(2);
-    expect(await bm.evaluate(() => window.__lastOpen === window.__firstOpen)).toBe(true);
-    expect(created()).toBe(1);
+    await openLiveSharePanel(bm);
+    const embedded = bm.frameLocator('[data-testid="live-share-frame"]');
+    await expect(embedded.getByTestId('owner-status')).toHaveAttribute('data-state', 'owner');
+    await expect(liveShareState(bm)).toHaveText('Live Share is open but not running. Start a session on the Live Share page.');
+    await closeLiveSharePanel(bm);
+    await openLiveSharePanel(bm);
+    await expect(bm.locator('[data-testid="live-share-frame"]')).toHaveCount(1);
+    expect(await bm.evaluate(() => window.__opens)).toBe(0);
+    expect(created()).toBe(0);
     expect(errors).toEqual([]);
     await context.close();
   });
@@ -568,9 +576,11 @@ test.describe('Live Share host and session UX (5C)', () => {
     const before = await hostSnapshot(host);
     await addPresetToken(host, 'Fighter');
     await expect(host.getByTestId('save-map')).toHaveAttribute('data-state', 'dirty');
+    await openLiveSharePanel(host);
     await expect(host.getByTestId('bm-live-share-unsaved')).toBeVisible();
     await expect(host.getByTestId('bm-live-share-unsaved')).toHaveText('You have unsaved edits: they stay private until you save.');
     expect(await hostSnapshot(host)).toEqual(before);
+    await closeLiveSharePanel(host);
     await save(host);
     await expect(host.getByTestId('bm-live-share-unsaved')).toBeHidden();
     await expect.poll(async () => (await hostSnapshot(host)).revision).toBeGreaterThan(before.revision);
@@ -579,7 +589,9 @@ test.describe('Live Share host and session UX (5C)', () => {
     await expect.poll(async () => [await liveShareState(host).getAttribute('data-state'), await liveShareState(tab2).getAttribute('data-state')].sort()).toEqual(['active', 'inactive']);
     const inactive = (await liveShareState(host).getAttribute('data-state')) === 'inactive' ? host : tab2;
     await expect(liveShareState(inactive)).toHaveText("Another Battle Map tab is sharing. Saving here doesn't update players.");
+    await openLiveSharePanel(inactive);
     await expect(inactive.getByTestId('bm-claim-publisher')).toBeVisible();
+    await expect(inactive.getByTestId('live-share-compact')).toHaveText('Another tab shares');
     await expect(session.getByTestId('share-status')).toContainText('from one of 2 open Battle Map tabs');
     // Closing the Battle Maps: players keep the last map, and the Live Share page says so.
     await host.close();

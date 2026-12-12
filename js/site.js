@@ -1,7 +1,9 @@
 const DM_TOOLBOX_BUILD = {
   name: "The DM's Toolbox",
-  version: "2.4.0",
+  version: "2.4.1",
   recentChanges: [
+    "New (Live Share, in development): the Battle Map's Live Share button opens a panel beside the map with the whole session (start, join link, seats, password, lock), so there is no second tab; close it and Live Share keeps running",
+    "New (Live Share, in development): when a player pings the map, you see it on your Battle Map too, with their seat's name, for a few seconds",
     "New (Live Share, in development): the Battle Map has a Live Share button next to Save; it opens the Live Share page in a new tab, where you start the session and get the join link for your players",
     "New (Live Share, in development): Live Share copes better with bad networks: a player whose connection dies without warning now reconnects by itself and the map image still finishes, a player connected for hours keeps the relay after the DM's page reloads, and if the relay is busy handing out connection details the page says so and connects directly",
     "New (Live Share, in development): reloading the DM's Live Share tab no longer ends the session: players see that the DM is reconnecting and get their seats back by themselves, and an open Battle Map shares its saved map again without rebuilding it",

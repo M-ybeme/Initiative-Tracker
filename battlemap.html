@@ -103,12 +103,43 @@
     .save-map-btn[data-state="saved"] { color: #fff; background: #1f7a45; border-color: #1f7a45; }
     @keyframes savePulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(251,191,36,.55); } 50% { box-shadow: 0 0 0 5px rgba(251,191,36,0); } }
     @media (prefers-reduced-motion: reduce) { .save-map-btn[data-state="dirty"] { animation: none; } }
-    /* Live Share (2.4.0): opens the Live Share page, which shares the saved map with players. */
+    /* Live Share (2.4.0; panel 2.4.1): the button opens the Live Share panel, which holds the Live Share
+       page itself (live-share.html?embedded=1). Collapsed, the button shows the session's state. */
     .live-share-btn { display: inline-flex; align-items: center; gap: 6px; padding: 5px 12px; min-height: 32px; background: #1a2233; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); font-size: 13px; cursor: pointer; white-space: nowrap; }
     .live-share-btn:hover { border-color: #283345; }
     .live-share-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .live-share-open-note { font-size: 12px; color: #fbbf24; }
-    .live-share-open-note:empty { display: none; }
+    .live-share-btn[aria-expanded="true"] { border-color: var(--accent); }
+    .live-share-btn-dot { width: 8px; height: 8px; border-radius: 50%; background: #4b5563; flex: none; }
+    .live-share-btn[data-state="sharing"] .live-share-btn-dot { background: #22c55e; }
+    .live-share-btn[data-state="running"] .live-share-btn-dot, .live-share-btn[data-state="attention"] .live-share-btn-dot { background: #fbbf24; }
+    .live-share-btn-state { color: var(--muted); }
+    .live-share-btn-state:empty { display: none; }
+    @media (max-width: 575.98px) { .live-share-btn-state { display: none; } }
+    .ls-drawer { position: fixed; top: var(--nav); right: 0; bottom: 0; width: min(440px, 100vw); z-index: 1050; display: flex; flex-direction: column; background: var(--panel); color: var(--ink); border-left: 1px solid #2a3a4c; box-shadow: -8px 0 24px rgba(0,0,0,.45); transition: transform .2s ease, visibility 0s linear 0s; }
+    /* Collapsed: moved out of view and made inert, never display:none or unloaded. The Live Share
+       page inside keeps running (signaling, players, the Web Lock and its recovery record). */
+    .ls-drawer:not(.open) { transform: translateX(100%); visibility: hidden; transition: transform .2s ease, visibility 0s linear .2s; }
+    /* Wider screens: the open panel gets its own room, so the map and its toolbar (Save, the Live Share
+       button) stay usable beside it instead of under it. The map re-fits through its ResizeObserver. */
+    @media (min-width: 768px) { html.ls-panel-open .map-wrap { margin-right: min(440px, 100vw); } }
+    .ls-drawer-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+    .ls-drawer-head h2 { font-size: 15px; font-weight: 600; margin: 0; flex: 1 1 auto; }
+    .ls-drawer-close { background: #1a2233; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); min-width: 32px; min-height: 32px; font-size: 16px; line-height: 1; }
+    .ls-drawer-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .ls-drawer-status { padding: 8px 12px; font-size: 13px; border-bottom: 1px solid var(--line); }
+    .ls-drawer-status:empty { display: none; }
+    .ls-drawer-frame { flex: 1 1 auto; min-height: 0; width: 100%; border: 0; background: var(--panel); }
+    @media (max-width: 767.98px) {
+      /* Phones: a bottom sheet over most of the screen; the map stays above it, Close returns to it. */
+      .ls-drawer { top: auto; left: 0; width: 100%; height: 85dvh; border-left: 0; border-top: 1px solid #2a3a4c; border-radius: 12px 12px 0 0; box-shadow: 0 -8px 24px rgba(0,0,0,.45); }
+      .ls-drawer:not(.open) { transform: translateY(100%); }
+    }
+    @media (prefers-reduced-motion: reduce) { .ls-drawer, .ls-drawer:not(.open) { transition: none; } }
+    /* Player pings on the DM's map (2.4.1): over the map, fog and tokens, never catching a press. */
+    .ls-ping-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: hidden; }
+    .ls-ping-pulse { transform-box: fill-box; transform-origin: center; animation: ls-ping-pulse 1s ease-out 3 forwards; }
+    @keyframes ls-ping-pulse { from { transform: scale(.4); opacity: 1; } to { transform: scale(1.8); opacity: 0; } }
+    @media (prefers-reduced-motion: reduce) { .ls-ping-pulse { animation: none; opacity: 0; } }
     .mode-tab { padding: 5px 14px; background: #1a2233; border: 1px solid var(--line); border-radius: 8px 8px 0 0; color: var(--muted); cursor: pointer; font-size: 13px; transition: background 0.15s, color 0.15s; }
     .mode-tab.active { background: var(--accent); color: #fff; border-color: var(--accent); outline: none; }
     .mode-tab-panel { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 4px 2px; border-top: 1px solid var(--line); }
@@ -563,11 +594,10 @@
           <button id="saveMapBtn" class="save-map-btn" type="button" data-state="clean" data-testid="save-map" title="Save map (Ctrl+S)" aria-label="Save map">
             <i class="bi bi-floppy" aria-hidden="true"></i><span class="save-label">Save</span>
           </button>
-          <button id="liveShareBtn" class="live-share-btn" type="button" data-testid="open-live-share" aria-label="Live Share (opens in a new tab)" title="Share your saved map with players: opens the Live Share page in a new tab">
-            <i class="bi bi-broadcast" aria-hidden="true"></i>Live Share
+          <button id="liveShareBtn" class="live-share-btn" type="button" data-testid="open-live-share" data-state="off" aria-expanded="false" aria-controls="liveShareDrawer" aria-label="Live Share: not running" title="Share your saved map with players: opens the Live Share panel">
+            <i class="bi bi-broadcast" aria-hidden="true"></i>Live Share<span class="live-share-btn-dot" aria-hidden="true"></span><span id="liveShareBtnState" class="live-share-btn-state" data-testid="live-share-compact" aria-hidden="true"></span>
           </button>
         </div>
-        <div id="liveShareOpenNote" class="live-share-open-note" data-testid="open-live-share-note" role="status"></div>
         <div id="fogControlsPanel" class="mode-tab-panel" role="tabpanel" aria-labelledby="tabFog">
           <button id="toggleFog">Fog: Off</button>
           <button id="fogReveal" disabled>Reveal</button>
@@ -636,6 +666,17 @@
       </div>
     </section>
   </div>
+
+  <!-- Live Share panel (2.4.1). It holds the Live Share page itself (live-share.html?embedded=1, made
+       on first open) so the DM runs a session without leaving the map. Closing it only hides it: the
+       page inside keeps the session, players and the Web Lock. js/battlemap-live-share.js runs it. -->
+  <aside id="liveShareDrawer" class="ls-drawer" data-testid="live-share-drawer" aria-label="Live Share" inert>
+    <div class="ls-drawer-head">
+      <h2><i class="bi bi-broadcast" aria-hidden="true"></i> Live Share</h2>
+      <button id="liveShareClose" class="ls-drawer-close" type="button" data-testid="close-live-share" aria-label="Close Live Share panel" title="Close (Esc). Live Share keeps running.">&times;</button>
+    </div>
+    <div id="liveShareStatusSlot" class="ls-drawer-status"></div>
+  </aside>
 
   <footer class="container-fluid site-footer" role="contentinfo"
           style="background:#0f1620;border-top:1px solid var(--line);position:fixed;left:0;right:0;bottom:0;display:none"></footer>
@@ -1040,6 +1081,7 @@
   let liveShareGeneration = 0; // bumped on every activation
   let readyGeneration = -1; // generation of the published state, if it was made with assets
   const readyListeners = new Set();
+  const viewListeners = new Set(); // 2.4.1: told after every frame drawn (the view may have changed)
   const liveShareReady = () => liveShareActive && readyGeneration === liveShareGeneration;
   function publishSaved(publication) {
     if (!publisher) return Promise.resolve(false);
@@ -1077,6 +1119,13 @@
     onLiveShareReady: (fn) => {
       readyListeners.add(fn);
       return () => readyListeners.delete(fn);
+    },
+    // 2.4.1, player pings on the DM's map: the current view (world -> canvas pixels: scale, then
+    // offset x, y), the canvas size in its own pixels, and the grid cell in world units. Read-only.
+    getView: () => ({ scale: state.view.scale, x: state.view.x, y: state.view.y, width: uiLayer.width, height: uiLayer.height, cell: state.grid.size }),
+    onViewChange: (fn) => {
+      viewListeners.add(fn);
+      return () => viewListeners.delete(fn);
     },
   });
   let liveShareActivation = Promise.resolve();
@@ -1699,7 +1748,8 @@
     if (dirty.ui || state.ui.measuring) renderUiLayer();
 
     dirty.map = dirty.fog = dirty.tokens = dirty.grid = dirty.ui = false;
-
+    // 2.4.1: the Live Share ping overlay follows the view (pan, zoom, resize).
+    viewListeners.forEach((fn) => { try { fn(); } catch (err) { console.warn('view listener failed', err); } });
   }
 
   // Render map image and grid on the map layer

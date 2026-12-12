@@ -220,15 +220,18 @@ let time;
 let snapshot;
 let players;
 let changes;
-function setup() {
+let dmPings; // 2.4.1: what the session players handed the page for the DM's Battle Map
+function setup({ onPing = (p) => dmPings.push(p) } = {}) {
   time = fakeTimers();
   snapshot = mapSnapshot();
   changes = 0;
+  dmPings = [];
   players = createSessionPlayers({
     getSnapshot: () => snapshot,
     getAsset: () => null,
     hasAsset: () => false,
     onChange: () => (changes += 1),
+    onPing,
     admission: createAdmissionModel({ now: time.now, passwordIterations: 10000 }),
     setTimer: time.setTimer,
     clearTimer: time.clearTimer,
@@ -426,6 +429,78 @@ describe('session host: map pings', () => {
     const diag = JSON.stringify(players.diagnostics());
     expect(diag).not.toMatch(/123\.25|456\.75|Aria|Bram/);
     expect(players.diagnostics().pings).toEqual({ accepted: 5, limited: 2, refused: 0 });
+  });
+});
+
+// ---- 2.4.1: accepted pings for the DM's Battle Map ---------------------------------------------------
+
+describe("session host: accepted pings for the DM's Battle Map (2.4.1)", () => {
+  let A;
+  let B;
+  let waiting;
+  beforeEach(async () => {
+    setup();
+    A = await joined('p1', 'Aria');
+    B = await joined('p2', 'Bram');
+    players.createSeat('Dara');
+    waiting = connect('p4');
+  });
+  const strip = ({ id, x, y, seat }) => ({ id, x, y, seat });
+
+  it('each accepted ping is handed over once, exactly as players get it, with the seat from the model', async () => {
+    A.link.receive(ping(400, 300));
+    players.renameSeat(B.seatId, 'Bram the Tall');
+    B.link.receive(ping(-10.5, 640));
+    expect(dmPings).toEqual([
+      { surface: 'battle-map', id: 1, x: 400, y: 300, seat: { id: A.seatId, name: 'Aria' } },
+      { surface: 'battle-map', id: 2, x: -10.5, y: 640, seat: { id: B.seatId, name: 'Bram the Tall' } },
+    ]);
+    expect(dmPings.map(strip)).toEqual(B.link.pings().map(strip));
+  });
+
+  it('refused, limited, waiting, removed, stale and after-the-end pings are never handed over', async () => {
+    A.link.receive(ping(5000, 5000)); // off the map
+    waiting.receive(ping(400, 300)); // not joined
+    for (let i = 0; i < 10; i++) B.link.receive(ping(100 + i, 100)); // 4 accepted, 6 limited
+    expect(dmPings.map((p) => p.seat.name)).toEqual(['Bram', 'Bram', 'Bram', 'Bram']);
+    players.kickSeat(A.seatId);
+    A.link.receive(ping(400, 300)); // kicked, link still open for its session-ended
+    time.advance(CLOSE_GRACE_MS);
+    A.link.receive(ping(400, 300)); // a stale link sending anyway
+    snapshot = null;
+    time.advance(PING_LIMIT.windowMs);
+    B.link.receive(ping(400, 300)); // no map shared
+    players.end();
+    B.link.receive(ping(400, 300));
+    expect(dmPings).toHaveLength(4);
+    expect(players.diagnostics().pings.accepted).toBe(dmPings.length);
+  });
+
+  it('a transport replaced by a seat reclaim (7A.1) never pings the DM; the new one does, as the same seat', async () => {
+    const credential = A.link.sent.find((m) => m.type === 'join-result').credential;
+    const fresh = connect('p5');
+    fresh.receive({ v: 1, type: 'rejoin-request', seatId: A.seatId, credential });
+    await players.idle();
+    expect(players.peerState('p5')).toBe('admitted');
+    expect(players.diagnostics().replaced).toBe(1);
+    A.link.receive(ping(400, 300)); // the old, replaced transport sending anyway
+    expect(dmPings).toEqual([]);
+    expect(B.link.pings()).toEqual([]);
+    fresh.receive(ping(410, 310));
+    expect(dmPings.map(strip)).toEqual([{ id: 1, x: 410, y: 310, seat: { id: A.seatId, name: 'Aria' } }]);
+  });
+
+  it("the page's handling never affects the session: players get the ping even if it throws", async () => {
+    setup({
+      onPing: () => {
+        throw new Error('page failed');
+      },
+    });
+    A = await joined('p1', 'Aria');
+    B = await joined('p2', 'Bram');
+    A.link.receive(ping(10, 10));
+    expect(B.link.pings()).toHaveLength(1);
+    expect(players.diagnostics().pings.accepted).toBe(1);
   });
 });
 

@@ -292,14 +292,18 @@ The Battle Map is a tactical combat visualization tool with support for fog-of-w
 - The setting is saved with the map and kept by **Export JSON / Import** (exports always include it; files exported before 2.3.27 have none, and their tokens are visible)
 
 **Live Share publishes only the saved map (v2.3.27; through the Live Share session page since Milestone 5A.4):**
-- **To start Live Share (v2.4.0):** press **Live Share** next to the Save button above the map. It opens the Live Share page in a new tab (or switches to it if it is already open from this Battle Map); press **Start Session** there and send players the join link. Keep the Battle Map open: it is where you edit and save what players see.
-- The room is run by the Live Share session page (`live-share.html`), not by the Battle Map: start Live Share there and keep the Battle Map open in another tab of the same browser. The Battle Map shows a small Live Share panel once a session page is open (with **Open Live Share**, and **Publish from this tab** when another Battle Map tab is the one sharing). Opening it with `?liveshare=1` only shows that panel early, for development
+- **To start Live Share (v2.4.1):** press **Live Share** next to the Save button above the map. The Live Share panel opens on the right (on phones, a sheet from the bottom) with the session controls: press **Start Session** and send players the join link. Opening the panel starts nothing by itself.
+- **Close the panel** (✕, Esc, or the Live Share button again) to get back to the map. Live Share keeps running and players stay connected; the button shows the session in short ("2 players · Sharing"). Open it again any time for seats, the password, the lock, the join link or End Session.
+- **Pings (v2.4.1):** when a player pings the map, you see it too: a ring with the seat's name at that spot for about three seconds, whether the panel is open or closed. Only pings Live Share accepted from a joined player appear, and nothing is saved or replayed.
+- **Reloading the Battle Map** takes the session back by itself (players wait a few seconds and keep their seats). **Closing the Battle Map** ends a session run from its panel unless you reopen it within about a minute.
+- The Live Share page also works on its own tab (`/live-share`), for troubleshooting. Only one runs Live Share at a time: if it is open elsewhere, the panel says so and waits, and the reverse.
+- (Before 2.4.1:) the room was run by the Live Share session page (`live-share.html`) in its own tab, with the Battle Map open in another tab of the same browser. The Battle Map shows a small Live Share panel once a session page is open (with **Open Live Share**, and **Publish from this tab** when another Battle Map tab is the one sharing). Opening it with `?liveshare=1` only shows that panel early, for development
 - Players see the Battle Map as last saved, never your working state. Edits stay private until you save; one save publishes them together (tokens, fog and background in step). The Save button's tooltip says "Save changes and update players" while this tab is sharing
 - A failed save publishes nothing: players keep the last saved map
 - A player who joins while you have unsaved changes gets the last saved map
 - A map that was never saved isn't shared until it is saved; one saved before Live Share started is shared as soon as it starts
 - After a reload, players get the saved map even if a draft is restored for you. While the saved map is still loading, or if its image can't be read, the Live Share panel says so and nothing new is shared
-- Closing or reloading the Battle Map doesn't end Live Share: players keep the last published map and new players still get it, images included
+- With Live Share in its own tab, closing or reloading the Battle Map doesn't end Live Share: players keep the last published map and new players still get it, images included. (With Live Share in the Battle Map's panel, see Reloading / Closing above.)
 - With two Battle Map tabs, one shares: a tab that isn't sharing saves normally without updating players
 - Without a Live Share session the Battle Map prepares nothing for it (no background composition, encoding or hashing)
 
