@@ -23,6 +23,16 @@ The DM's Toolbox has evolved through focused feature releases. Minor versions (2
 
 ## [Unreleased]
 
+### Fixed
+- **Compendium:** the first spell list no longer shows non-SRD spells; the SRD filter now runs before any page draws its lists.
+- **Encounter Builder:** XP and difficulty use the monster's published CR, or the one picked in the editor. The estimate from its stats, which counted an Acolyte as CR 0, is used only when there is no stated CR and is now labelled "est." CR 21-30 monsters are worth XP too (they counted as 0).
+- **Tavern → NPC Generator:** "Open in NPC Gen" opens with that NPC instead of a random batch.
+- **Battle Map → Initiative Tracker:** "Add to Initiative" keeps the token's current HP (0 included). Tokens are added as NPCs, and tokens newly sent from the Character Manager as PCs.
+- **Battle Map:** placing, deleting, duplicating or selecting a token shows on the map at once, not after the next pan or zoom. On phones the menu button no longer covers the Fog tab.
+- **Loot Generator:** Clear and Download .md can be clicked again at about 1024 px wide.
+- **Help and notes side panels:** the Close button is no longer hidden behind the navbar.
+- **Home page:** the privacy line now says the site counts page views anonymously with GoatCounter.
+
 ## [2.4.1] - 2026-12-11 (not yet tagged)
 **Live Share: the session panel on the Battle Map, and player pings on the DM's map**
 

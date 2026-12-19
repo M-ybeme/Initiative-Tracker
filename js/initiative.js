@@ -42,6 +42,9 @@ const statusEffects = [
   }
 
   // ---------- Battle Map Auto-Import ----------
+  // Current HP of the combatant being imported: the add form only has Max HP, so its submit handler
+  // reads this. Null outside an import.
+  let importedCurrentHP = null;
   function checkBattleMapImport() {
     console.log('Checking for battle map import, hash:', window.location.hash);
 
@@ -78,15 +81,19 @@ const statusEffects = [
             $('initiative-roll').value = d20Roll + initBonus;
           }
 
-          // Set type - use provided type or default to 'npc'
-          $('character-type').value = data.type || 'npc';
+          // Match the type to the form's options whatever its case; anything unknown is an NPC
+          const typeOptions = Array.from($('character-type').options, o => o.value);
+          const wantedType = String(data.type || '').toLowerCase();
+          $('character-type').value = typeOptions.find(t => t.toLowerCase() === wantedType) || 'NPC';
 
           // Auto-submit the form after a brief delay
           setTimeout(() => {
             const form = document.getElementById('initiative-form');
             if (form) {
               console.log('Auto-submitting form with character:', data.name);
+              importedCurrentHP = parseWholeNumber(data.currentHp);
               form.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
+              importedCurrentHP = null;
 
               // Show a toast notification
               const source = data.source || 'Battle Map';
@@ -2083,7 +2090,7 @@ $('clear-dice-history').addEventListener('click', ()=>{
       name,
       type,
       initiative: init,
-      currentHP: maxHP,
+      currentHP: Math.max(0, importedCurrentHP ?? maxHP),
       maxHP,
       tempHP: 0,
       notes: '',

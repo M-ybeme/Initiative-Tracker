@@ -778,6 +778,70 @@ function makeWants(rng){ return pickN(rng, WANTS, 2).join("; ") + "."; }
 function makeAvoids(rng){ return pickN(rng, AVOIDS, 2).join("; ") + "."; }
 function makeSecret(rng){ return pick(rng, SECRETS) + "."; }
 
+// One NPC card. The fields are HTML: text from outside this page must be escaped first.
+function buildNPCCard({ name, nameClass, desc, voice, mans, quirk, wants, avoids, secret }){
+  const col = document.createElement("div"); col.className = "col";
+  const div = document.createElement("div"); div.className = "npc-tile";
+  div.innerHTML = `
+    <div class="npc-field mb-2">
+      <b>Name:</b> <span class="npc-name-display ${nameClass}">${name}</span>
+      <button class="btn btn-outline-success btn-sm ms-2 npc-name-gen-btn" title="Generate Name">
+        <i class="bi bi-person-badge me-1"></i>Generate Name
+      </button>
+    </div>
+    <div class="npc-field"><b>Description:</b> ${desc}</div>
+    <div class="npc-field"><b>Voice:</b> ${voice}</div>
+    <div class="npc-field"><b>Mannerisms:</b> ${mans}</div>
+    <div class="npc-field"><b>Quirk:</b> ${quirk}</div>
+    <div class="npc-field"><b>Wants:</b> ${wants}</div>
+    <div class="npc-field"><b>Wants to Avoid:</b> ${avoids}</div>
+    <div class="npc-field"><b>Secret:</b> ${secret}</div>
+    <div class="mt-2 d-grid gap-2 d-sm-flex flex-wrap">
+      <button class="btn btn-outline-warning btn-sm npc-stat-gen-btn" title="Generate Combat Stats">
+        <i class="bi bi-shield-fill-check me-1"></i>Generate Stats
+      </button>
+      <button class="btn btn-outline-info btn-sm npc-copy-btn" title="Copy this NPC">
+        <i class="bi bi-clipboard me-1"></i>Copy
+      </button>
+      <button class="btn btn-outline-success btn-sm npc-initiative-btn" title="Send to Initiative Tracker" style="display:none;">
+        <i class="bi bi-arrow-right-circle me-1"></i>Initiative
+      </button>
+      <button class="btn btn-outline-secondary btn-sm npc-download-btn" title="Download Stats as Text" style="display:none;">
+        <i class="bi bi-file-text me-1"></i>Download
+      </button>
+    </div>
+    <div class="npc-stats-display mt-2" style="display:none;"></div>
+  `;
+  col.appendChild(div);
+  return col;
+}
+
+// "Open in NPC Gen" on the Tavern page (js/tavern/tavern-ui.js) leaves the NPC in localStorage
+// and opens this page. Shows that NPC and returns true, or returns false when there is none. It is used
+// once, and one left unopened (a blocked popup) expires. The URL's ?from=tavern is not relied on: a
+// server that redirects npc.html to /npc may drop it.
+function showTavernNPC(){
+  let npc = null;
+  try{
+    npc = JSON.parse(localStorage.getItem("tavern-npc-handoff"));
+    localStorage.removeItem("tavern-npc-handoff");
+  }catch(e){ console.warn("The NPC sent from the Tavern page could not be read:", e); }
+  if(!npc?.desc || !(Date.now() - npc.timestamp < 60000)) return false;
+
+  const text = v => String(v ?? "").replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+  const role = text(npc.role), desc = text(npc.desc);
+  const out = $("npc-out"); out.innerHTML = "";
+  out.appendChild(buildNPCCard({
+    name: "[No name yet]", nameClass: "text-info",
+    desc: role ? `${role}: ${desc}` : desc,
+    voice: text(npc.voice), mans: text(npc.mannerisms), quirk: text(npc.quirk),
+    wants: text(npc.wants), avoids: text(npc.avoids), secret: text(npc.secret)
+  }));
+  const pill = document.createElement("span"); pill.className = "npc-pill"; pill.textContent = "From: Tavern";
+  $("npc-meta").replaceChildren(pill);
+  return true;
+}
+
 function generate(){
   const settlement = $("npc-settlement").value;
   const count = clamp(+$("npc-count").value || 12, 1, 500);
@@ -814,40 +878,7 @@ function generate(){
       nameClass = "text-success";
     }
 
-    // render card
-    const col = document.createElement("div"); col.className = "col";
-    const div = document.createElement("div"); div.className = "npc-tile";
-    div.innerHTML = `
-      <div class="npc-field mb-2">
-        <b>Name:</b> <span class="npc-name-display ${nameClass}">${generatedName}</span>
-        <button class="btn btn-outline-success btn-sm ms-2 npc-name-gen-btn" title="Generate Name">
-          <i class="bi bi-person-badge me-1"></i>Generate Name
-        </button>
-      </div>
-      <div class="npc-field"><b>Description:</b> ${desc}</div>
-      <div class="npc-field"><b>Voice:</b> ${voice}</div>
-      <div class="npc-field"><b>Mannerisms:</b> ${mans}</div>
-      <div class="npc-field"><b>Quirk:</b> ${quirk}</div>
-      <div class="npc-field"><b>Wants:</b> ${wants}</div>
-      <div class="npc-field"><b>Wants to Avoid:</b> ${avoids}</div>
-      <div class="npc-field"><b>Secret:</b> ${secret}</div>
-      <div class="mt-2 d-grid gap-2 d-sm-flex flex-wrap">
-        <button class="btn btn-outline-warning btn-sm npc-stat-gen-btn" title="Generate Combat Stats">
-          <i class="bi bi-shield-fill-check me-1"></i>Generate Stats
-        </button>
-        <button class="btn btn-outline-info btn-sm npc-copy-btn" title="Copy this NPC">
-          <i class="bi bi-clipboard me-1"></i>Copy
-        </button>
-        <button class="btn btn-outline-success btn-sm npc-initiative-btn" title="Send to Initiative Tracker" style="display:none;">
-          <i class="bi bi-arrow-right-circle me-1"></i>Initiative
-        </button>
-        <button class="btn btn-outline-secondary btn-sm npc-download-btn" title="Download Stats as Text" style="display:none;">
-          <i class="bi bi-file-text me-1"></i>Download
-        </button>
-      </div>
-      <div class="npc-stats-display mt-2" style="display:none;"></div>
-    `;
-    col.appendChild(div); out.appendChild(col);
+    out.appendChild(buildNPCCard({ name: generatedName, nameClass, desc, voice, mans, quirk, wants, avoids, secret }));
 
     rows.push({
       name: generatedName,
@@ -1551,8 +1582,8 @@ document.addEventListener("DOMContentLoaded", ()=>{
     }
   });
 
-  // initial batch
-  generate();
+  // the NPC sent from the Tavern page, or an initial batch
+  if(!showTavernNPC()) generate();
 });
 })();
 </script>

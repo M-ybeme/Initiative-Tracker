@@ -977,7 +977,8 @@
       { cr:27, min:249, max:266, expAtk:13, expDC:22 }, { cr:28, min:267, max:284, expAtk:13, expDC:22 }, { cr:29, min:285, max:302, expAtk:13, expDC:22 },
       { cr:30, min:303, max:320, expAtk:14, expDC:23 }
     ];
-    const CR_XP = { "0":10,"0.125":25,"0.25":50,"0.5":100,"1":200,"2":450,"3":700,"4":1100,"5":1800,"6":2300,"7":2900,"8":3900,"9":5000,"10":5900,"11":7200,"12":8400,"13":10000,"14":11500,"15":13000,"16":15000,"17":18000,"18":20000,"19":22000,"20":25000 };
+    const CR_XP = { "0":10,"0.125":25,"0.25":50,"0.5":100,"1":200,"2":450,"3":700,"4":1100,"5":1800,"6":2300,"7":2900,"8":3900,"9":5000,"10":5900,"11":7200,"12":8400,"13":10000,"14":11500,"15":13000,"16":15000,"17":18000,"18":20000,"19":22000,"20":25000,
+      "21":33000,"22":41000,"23":50000,"24":62000,"25":75000,"26":90000,"27":105000,"28":120000,"29":135000,"30":155000 };
     const PARTY_THRESH = {
       1:{ easy:25,  med:50,   hard:75,   dead:100 },
       2:{ easy:50,  med:100,  hard:150,  dead:200 },
@@ -1124,6 +1125,18 @@
 
     // XP / multipliers
     function crToXp(cr){ return CR_XP[String(cr)] ?? 0; }
+    // A stated CR as a number, or null when there is none. Imported JSON may spell it "1/4".
+    function parseCR(value){
+      if (value == null || String(value).trim() === '') return null;
+      const [num, den] = String(value).split('/').map(Number);
+      const cr = den === undefined ? num : num / den;
+      return Number.isFinite(cr) ? cr : null;
+    }
+    // The CR a monster counts as: the one picked in the editor, else its published CR, and only
+    // without either the estimate from its stats (which can't see spellcasting, for one).
+    function effectiveCR(m){
+      return parseCR(m.cr_override) ?? parseCR(m.cr) ?? m.calc?.cr ?? null;
+    }
 
     // === Monster count bucket + party size adjustment (DMG-style) ===
     function monsterCountBucket(n){
@@ -1486,8 +1499,8 @@
           <div class="d-flex justify-content-between align-items-start">
             <div style="flex: 1;">
               <div class="fw-semibold">${m.name} <span class="text-secondary">(${m.type||'—'}${m.size?`, ${m.size}`:''})</span></div>
-              <div class="small text-secondary">AC ${m.ac ?? '—'} • HP ${m.hp ?? '—'} • CR ${m.calc?.cr ?? (m.cr ?? '—')}
-                <span class="ms-2">[off ${m.calc?.offCR ?? '—'} / def ${m.calc?.defCR ?? '—'}]</span>
+              <div class="small text-secondary">AC ${m.ac ?? '—'} • HP ${m.hp ?? '—'} • CR ${effectiveCR(m) ?? '—'}
+                <span class="ms-2">[est. ${m.calc?.cr ?? '—'}: off ${m.calc?.offCR ?? '—'} / def ${m.calc?.defCR ?? '—'}]</span>
               </div>
               ${actionSummary}
               <button class="btn btn-sm btn-link text-warning p-0 mt-1" data-role="toggle" data-i="${idx}">
@@ -1498,7 +1511,7 @@
             <div class="d-flex align-items-center gap-2">
               <input class="form-control form-control-sm" type="number" min="1" value="${m.qty}" style="width:70px" data-role="qty" data-i="${idx}">
               <button class="btn btn-sm btn-outline-secondary" title="Edit in Custom Monster editor" data-role="edit" data-i="${idx}"><i class="bi bi-pencil"></i></button>
-              <button class="btn btn-sm btn-outline-info" title="Recalc CR" data-role="recalc" data-i="${idx}"><i class="bi bi-arrow-clockwise"></i></button>
+              <button class="btn btn-sm btn-outline-info" title="Recalculate the estimated CR" data-role="recalc" data-i="${idx}"><i class="bi bi-arrow-clockwise"></i></button>
               <button class="btn btn-sm btn-outline-danger" title="Remove" data-role="del" data-i="${idx}"><i class="bi bi-x-lg"></i></button>
             </div>
           </div>`;
@@ -1643,7 +1656,7 @@
       let baseXP=0, count=0;
       const grouped = Object.create(null);
       roster.forEach(m=>{
-        const xpEach = crToXp(m.calc?.cr ?? m.cr ?? 0);
+        const xpEach = crToXp(effectiveCR(m) ?? 0);
         const qty = m.qty||1;
         baseXP += xpEach * qty;
         count  += qty;
@@ -2071,7 +2084,7 @@
     // -------------------- Export --------------------
     function buildTrackerNotes(m) {
       const parts = [];
-      parts.push(`CR ${m.calc?.cr ?? (m.cr ?? '—')} • ${m.type || '—'}${m.size ? `, ${m.size}` : ''}`);
+      parts.push(`CR ${effectiveCR(m) ?? '—'} • ${m.type || '—'}${m.size ? `, ${m.size}` : ''}`);
 
       // Speed
       if (m.speed) parts.push(`Speed: ${m.speed}`);
@@ -2224,7 +2237,7 @@
         if (m.alignment) typeStr += `, ${m.alignment}`;
         text += `${typeStr}\n`;
         const profBonus = m.proficiency_bonus || m.profBonus;
-        text += `CR ${m.calc?.cr ?? (m.cr ?? '—')}${profBonus ? ` (Proficiency Bonus +${profBonus})` : ''}\n\n`;
+        text += `CR ${effectiveCR(m) ?? '—'}${profBonus ? ` (Proficiency Bonus +${profBonus})` : ''}\n\n`;
 
         // Core Stats
         let acStr = `Armor Class: ${m.ac ?? '—'}`;
@@ -2270,7 +2283,7 @@
 
         // Calculated CR breakdown
         if (m.calc) {
-          text += `CR Breakdown: Off ${m.calc.offCR} / Def ${m.calc.defCR} = ${m.calc.cr}\n\n`;
+          text += `Estimated CR: Off ${m.calc.offCR} / Def ${m.calc.defCR} = ${m.calc.cr}\n\n`;
         }
 
         // Special Abilities
@@ -2426,7 +2439,7 @@
       const t = thresholdsForParty(party);
       let baseXP=0, count=0;
       roster.forEach(m=>{
-        const xpEach = crToXp(m.calc?.cr ?? m.cr ?? 0);
+        const xpEach = crToXp(effectiveCR(m) ?? 0);
         baseXP += xpEach * (m.qty||1);
         count  += (m.qty||1);
       });

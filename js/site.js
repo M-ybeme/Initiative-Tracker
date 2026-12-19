@@ -526,7 +526,9 @@ if (typeof IndexedDBStorage !== 'undefined' && IndexedDBStorage.isSupported()) {
     });
   }
 
-  window.addEventListener('load', () => {
+  // DOMContentLoaded, not load: this script comes first, so the data is pruned before any page's own
+  // DOMContentLoaded listener draws it, and no page has to wait for its images to show the right list.
+  document.addEventListener('DOMContentLoaded', () => {
     const filter = window.SRDContentFilter;
     if (!filter) return;
 

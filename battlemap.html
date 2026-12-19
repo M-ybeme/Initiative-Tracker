@@ -38,6 +38,9 @@
     body { margin: 0; color: var(--ink); padding-top: var(--nav); }
     .navbar { height: var(--nav); background:#0f1620; border-bottom:1px solid var(--line) }
 
+    /* The bar has a fixed height: a wrapped button would land on the map's toolbar */
+    @media (max-width: 359.98px){ .navbar-brand { font-size: 1rem; margin-right: 0; } }
+
     /* Layout */
     .map-wrap{
       min-height: calc(100dvh - var(--nav));
@@ -227,12 +230,13 @@
       </a>
 
       <!-- Mobile Controls button -->
-      <button class="btn btn-outline-light d-lg-none ms-auto"
+      <button class="btn btn-outline-light d-lg-none ms-auto me-2"
               type="button"
+              aria-label="Controls"
               data-bs-toggle="offcanvas"
               data-bs-target="#controlsDrawer"
               aria-controls="controlsDrawer">
-        <i class="bi bi-sliders"></i> Controls
+        <i class="bi bi-sliders"></i><span class="d-none d-sm-inline"> Controls</span>
       </button>
 
       <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#navbarSupportedContent"
@@ -1371,6 +1375,7 @@
         selected: !!t.selected,
         hp: t.hp,
         maxHp: t.maxHp,
+        type: t.type,
         showLabel: t.showLabel,
         visibleToPlayers: t.visibleToPlayers !== false,
         statusConditions: t.statusConditions,
@@ -3109,10 +3114,11 @@
     const name = document.getElementById('initName').value.trim();
     if (!name) { document.getElementById('initName').focus(); return; }
     const maxHp     = parseInt(document.getElementById('initMaxHp').value) || 0;
-    const currentHp = parseInt(document.getElementById('initCurrentHp').value) || maxHp;
+    const typedHp   = parseInt(document.getElementById('initCurrentHp').value);
+    const currentHp = Number.isNaN(typedHp) ? maxHp : typedHp; // 0 HP is a real value, blank means full
     const ac        = parseInt(document.getElementById('initAc').value) || 10;
     const initiative= parseInt(document.getElementById('initRoll').value) || 0;
-    const data = { name, maxHp, currentHp: currentHp, ac, initiative, useActualInitiative: true };
+    const data = { name, maxHp, currentHp: currentHp, ac, initiative, useActualInitiative: true, type: activeModalToken?.type || 'NPC' };
     localStorage.setItem('dmtools.pendingInitiativeImport', JSON.stringify(data));
     getModal('initiativeModal').hide();
     const w = window.open('initiative.html#autoimport', '_blank');
@@ -3170,7 +3176,7 @@
     } else if (cmd==='addToInitiative'){
       activeModalToken = t;
       document.getElementById('initName').value      = t.name || '';
-      document.getElementById('initCurrentHp').value = t.hp   || '';
+      document.getElementById('initCurrentHp').value = t.maxHp ? (t.hp ?? '') : (t.hp || '');
       document.getElementById('initMaxHp').value     = t.maxHp || '';
       document.getElementById('initAc').value        = 10;
       document.getElementById('initRoll').value      = 0;
@@ -3394,7 +3400,7 @@
       tokens: state.tokens.map(t => ({
         id: t.id, name: t.name, imgSrc: t.imgSrc,
         x: t.x, y: t.y, w: t.w, h: t.h, rot: t.rot,
-        selected: !!t.selected, hp: t.hp, maxHp: t.maxHp,
+        selected: !!t.selected, hp: t.hp, maxHp: t.maxHp, type: t.type,
         showLabel: t.showLabel, statusConditions: t.statusConditions,
         // Always explicit: a hidden token must stay hidden through Export / Import (a missing
         // value, as in files exported before 2.3.27, means visible).
@@ -3877,7 +3883,9 @@
     }
   }
 
+  // Every change to the tokens or their selection ends here, so the map is redrawn here too.
   function updateTokenList(){
+    dirty.tokens = true; requestRender();
     tokenListEl.innerHTML = '';
     for(const t of state.tokens){
       const el = document.createElement('button');
@@ -3985,6 +3993,7 @@
                   const newToken = {
                     id: 't_'+Math.random().toString(36).slice(2,9),
                     name: token.name,
+                    type: token.type,
                     imgSrc: token.tokenImage,
                     img,
                     x: center.x - size/2,
