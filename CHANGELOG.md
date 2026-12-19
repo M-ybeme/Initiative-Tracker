@@ -17,11 +17,14 @@ The DM's Toolbox has evolved through focused feature releases. Minor versions (2
 - **1.9.x**: Battle map measurement tools, persistent fog shapes, and generator integration across NPC/Tavern/Shop systems
 - **1.8.x**: Spell database expansion to 432+ spells, inventory management, loot generator overhaul, and character token generation
 
-**Current version: 2.4.1 (December 2026, not yet tagged)**
+**Current version: 2.4.2 (December 2026, not yet tagged)**
 
 ---
 
 ## [Unreleased]
+
+## [2.4.2] - 2026-12-19 (not yet tagged)
+**Bug fixes from the December polish review**
 
 ### Fixed
 - **Compendium:** the first spell list no longer shows non-SRD spells; the SRD filter now runs before any page draws its lists.

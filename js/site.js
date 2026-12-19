@@ -1,7 +1,13 @@
 const DM_TOOLBOX_BUILD = {
   name: "The DM's Toolbox",
-  version: "2.4.1",
+  version: "2.4.2",
   recentChanges: [
+    "Fix: the Compendium's first spell list no longer shows non-SRD spells",
+    "Fix: the Encounter Builder works out XP and difficulty from a monster's published CR (or the one you pick); its own estimate is used only when there is none, and CR 21-30 monsters now count",
+    "Fix: the Tavern's Open in NPC Gen button opens that NPC instead of a random batch",
+    "Fix: adding a Battle Map token to initiative keeps its current HP and adds it as an NPC, or as a PC for characters newly sent from the Character Manager",
+    "Fix: Battle Map tokens appear and disappear as soon as you add or delete them, and on phones the menu button no longer covers the Fog tab",
+    "Fix: the Loot Generator's Clear button and the Close buttons of the help and notes panels can be clicked again",
     "New (Live Share, in development): the Battle Map's Live Share button opens a panel beside the map with the whole session (start, join link, seats, password, lock), so there is no second tab; close it and Live Share keeps running",
     "New (Live Share, in development): when a player pings the map, you see it on your Battle Map too, with their seat's name, for a few seconds",
     "New (Live Share, in development): the Battle Map has a Live Share button next to Save; it opens the Live Share page in a new tab, where you start the session and get the join link for your players",
